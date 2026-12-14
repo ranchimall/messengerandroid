@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!--
+      The app is served by the Node runtime on loopback. Android blocks cleartext
+      by default, so allow it only for the local server; everything else (the
+      messenger's CDN assets, relays) stays subject to the default policy.
+    -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>

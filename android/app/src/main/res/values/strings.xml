@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Peercloud</string>
+    <string name="starting_node">Starting the local P2P node…</string>
+    <string name="node_failed">The local node did not start. Check adb logcat (tag NODEJS-MOBILE).</string>
+    <string name="notification_channel">Peercloud P2P</string>
+    <string name="notification_preparing">Preparing the P2P runtime…</string>
+    <string name="notification_starting">Starting the P2P node…</string>
+    <string name="notification_running">Peercloud is running</string>
+    <string name="notification_stopped">The P2P node stopped</string>
+</resources>

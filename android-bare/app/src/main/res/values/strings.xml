@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RanchiMall Messenger</string>
+    <string name="notification_channel">RanchiMall Messenger</string>
+    <string name="notification_running">P2P messaging active</string>
+    <string name="notification_message_channel">Messages</string>
+    <string name="notification_message_channel_description">Incoming P2P messages</string>
+    <string name="notification_new_message">New message from %1$s</string>
+</resources>

@@ -1,0 +1,37 @@
+{
+  "name": "ranchimall-p2p",
+  "version": "1.0.0",
+  "private": true,
+  "description": "P2P transport for RanchiMall Messenger (direct messages and groups)",
+  "main": "engine.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node start.js",
+    "bridge": "node bridge-server.js",
+    "relay": "node relay.js",
+    "app": "node serve.js",
+    "test": "node --test test/group-test.js test/engine-group-test.js",
+    "test:group": "node --test test/group-test.js",
+    "test:engine-group": "node --test test/engine-group-test.js",
+    "test:engine": "node test/engine-test.js",
+    "test:auth": "node test/auth-test.js",
+    "test:lifecycle": "node test/lifecycle-test.js",
+    "test:init-order": "node test/init-order-test.js",
+    "test:integration": "node test/integration-test.js",
+    "test:cloudless": "node test/cloudless-test.js",
+    "test:relay": "node test/relay-test.js",
+    "test:users": "node test/two-users-test.js",
+    "test:live": "node test/bridge-test.js",
+    "test:bridge": "node test/bridge-test.js",
+    "test:adapter": "node test/adapter-test.js"
+  },
+  "dependencies": {
+    "bare-crypto": "^1.16.1",
+    "compact-encoding": "^3.5.2",
+    "corestore": "^7.16.1",
+    "hypercore": "^11.39.6",
+    "hyperswarm": "^4.17.2",
+    "protomux": "^3.13.0",
+    "ws": "^8.18.0"
+  }
+}

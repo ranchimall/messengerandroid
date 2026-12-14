@@ -1,0 +1,14 @@
+node_modules/
+mesh-data/
+.test-tmp/
+_stage/
+.pid
+
+# Development-only suites. Nothing under test/ is loaded by serve.js or the
+# engine. The deterministic group suites ship with the project; the rest are
+# local-only.
+test/*
+!test/group-test.js
+!test/engine-group-test.js
+
+relay-data/

@@ -1,0 +1,6 @@
+{
+  "appRoot": "C:\\Users\\Aniruddha\\courses\\peercloud\\app",
+  "_comment": "Local copy of the RanchiMall Messenger files (index.html, scripts, css, assets). Read-only for the P2P engine.",
+  "_relays": "Storage-peer public keys (hex) this client may fetch from. Empty means direct peers only.",
+  "relays": []
+}
