@@ -1,6 +1,6 @@
-# Peercloud Android app
+# RanchiMall Holepunch Messenger
 
-Peercloud is the Android messenger behind RanchiMall Messenger. It loads the
+RanchiMall Holepunch Messenger is the Android messenger app. It loads the
 existing web UI in a WebView and runs the P2P engine on Bare, so two phones can
 talk to each other without a server. Identity and message signing use FLO.
 
@@ -92,8 +92,6 @@ Install and start it:
 
 ```bash
 adb install -r android-bare/app/build/outputs/apk/debug/app-debug.apk
-adb shell am start -n com.ranchimall.peercloud/.MainActivity
-adb logcat -s PeercloudBare PeercloudBridge
 ```
 
 For a release build:
@@ -123,8 +121,6 @@ apksigner sign \
   gateway or a local companion.
 - Only arm64 is built.
 - Some UI scripts are loaded from CDNs on first run, so the phone needs network.
-- The old `android/` nodejs-mobile app is a frozen spike. It doesn't work and
-  shouldn't be installed.
 
 ## Where things live
 
@@ -140,7 +136,6 @@ p2p/bare/flo-lib-bare.js     FLO sandbox for Bare
 android-bare/                Android app (Kotlin + WebView + Bare Kit)
 android-bare/app/src/main/   Kotlin sources, WebView assets, resources
 android-bare/scripts/        Bare pack/link + Gradle build script
-android/                     Frozen Node spike (do not use)
 deploy/                      Relay systemd unit
 tools/                       Small desktop build helper
 ```
