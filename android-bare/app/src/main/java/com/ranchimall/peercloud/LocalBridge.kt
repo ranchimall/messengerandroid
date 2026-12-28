@@ -24,8 +24,10 @@ import java.util.concurrent.ConcurrentHashMap
 class LocalBridge(
     private val ipc: Ipc,
     private val scope: CoroutineScope,
-    private val onMessage: ((String) -> Unit)? = null,
-    private val outboxFile: File? = null
+    private val outboxFile: File? = null,
+    private val credentials: CredentialStore? = null,
+    private val onBareReady: (() -> Unit)? = null,
+    private val onMessage: ((String) -> Unit)? = null
 ) {
 
     private val clients = ConcurrentHashMap.newKeySet<WebSocket>()
@@ -40,6 +42,10 @@ class LocalBridge(
     private val pending = ArrayDeque<String>()
     private val pendingLock = Any()
 
+    // Mirrors of the session data so the host can persist it for restarts.
+    private var storedKey: String? = null
+    private var storedGroups: JSONObject? = null
+
     @Volatile
     private var server: WebSocketServer? = null
 
@@ -48,6 +54,11 @@ class LocalBridge(
 
     private fun newServer() = object : WebSocketServer(InetSocketAddress("127.0.0.1", PORT)) {
         override fun onOpen(conn: WebSocket, handshake: ClientHandshake) {
+            if (handshake.resourceDescriptor != "/?t=${BridgeAuth.token}") {
+                Log.w(TAG, "rejected unauthenticated client")
+                conn.close(1008, "unauthorized")
+                return
+            }
             synchronized(pendingLock) {
                 clients.add(conn)
                 replayPending(conn)
@@ -56,11 +67,18 @@ class LocalBridge(
         }
 
         override fun onClose(conn: WebSocket, code: Int, reason: String, remote: Boolean) {
-            clients.remove(conn)
-            writeToBare("{\"op\":\"disconnect\"}")
+            if (!clients.remove(conn)) return
+            // Do NOT tear the Bare session down here. Closing the activity
+            // destroys the WebView and closes this socket, but the foreground
+            // service must keep the engine and the registered key alive to
+            // post notifications while the app is closed. `page-closed` drops
+            // the write authorization; sign-out sends an explicit `logout`.
+            writeToBare("{\"op\":\"page-closed\"}")
         }
 
         override fun onMessage(conn: WebSocket, message: String) {
+            if (conn !in clients) return
+            if (handleClientMessage(message)) return
             writeToBare(message)
         }
 
@@ -146,11 +164,19 @@ class LocalBridge(
                 input.delete(0, index + 1)
                 if (line.isBlank()) continue
 
-                inspect(line)
-                val isRecord = line.contains("\"op\":\"record\"")
+                if (line.contains("\"bridge-ready\"")) {
+                    onBareReady?.invoke()
+                    continue
+                }
+
+                val isRecord = inspect(line)
 
                 synchronized(pendingLock) {
                     if (isRecord && clients.isEmpty()) {
+                        // Nobody can receive it right now: hold it until the
+                        // WebView connects, then replay it (without a second
+                        // notification). Bounded so a long background run
+                        // cannot grow without limit.
                         queueLocked(line)
                     } else {
                         var delivered = 0
@@ -162,6 +188,8 @@ class LocalBridge(
                                 Log.e(TAG, "ws send failed", t)
                             }
                         }
+                        // The socket went away between the check and the send:
+                        // keep the record for the next WebView.
                         if (isRecord && delivered == 0) queueLocked(line)
                     }
                 }
@@ -169,16 +197,121 @@ class LocalBridge(
         }
     }
 
+    /**
+     * The notification request comes from the page, after the record was
+     * decrypted and accepted. The record itself says nothing about who it is
+     * for — every contact's Hypercore also carries their messages to other
+     * people — so notifying from a raw record leaked "you have a message" to
+     * devices that could not read it.
+     */
+    private fun handleClientMessage(message: String): Boolean {
+        val obj = try {
+            JSONObject(message)
+        } catch (_: Throwable) {
+            return false
+        }
+
+        when (obj.optString("op")) {
+            "notify" -> {
+                val from = obj.optString("from")
+                if (from.isNotEmpty() && from != selfFloID) onMessage?.invoke(from)
+                return true
+            }
+            "registerKey" -> {
+                val key = obj.optString("privateKey")
+                if (key.isNotEmpty()) {
+                    storedKey = key
+                    persistCredentials()
+                }
+            }
+            "registerGroups" -> {
+                storedGroups = obj.optJSONObject("groups")
+                persistCredentials()
+            }
+            "logout" -> {
+                storedKey = null
+                storedGroups = null
+                credentials?.clear()
+            }
+        }
+
+        return false
+    }
+
+    private fun persistCredentials() {
+        val store = credentials ?: return
+        val key = storedKey ?: return
+        val floID = selfFloID ?: return
+
+        try {
+            val obj = JSONObject()
+                .put("floID", floID)
+                .put("privateKey", key)
+            storedGroups?.let { obj.put("groups", it) }
+            store.save(obj.toString())
+        } catch (t: Throwable) {
+            Log.e(TAG, "could not save credentials", t)
+        }
+    }
+
+    /** Used by the service to restore the engine before any WebView connects. */
+    fun sendToBare(message: String) {
+        writeToBare(message)
+    }
+
+    /**
+     * Only the ordinary chat record ("MESSAGE") from another identity can
+     * become a notification. Control records, receipts, group membership and
+     * the user's own echo stay silent.
+     *
+     * Returns true when the line is a record, which tells [feed] whether it has
+     * to be kept for a later replay.
+     */
+    private fun inspect(line: String): Boolean {
+        val obj = try {
+            JSONObject(line)
+        } catch (_: Throwable) {
+            return false
+        }
+
+        when (obj.optString("op")) {
+            "ready" -> {
+                selfFloID = obj.optString("floID").ifBlank { null }
+                Log.i(TAG, "session identity: $selfFloID")
+            }
+            "record" -> {
+                // The Bare bridge decrypted this record with the registered
+                // account key and marked it as addressed to this identity, so
+                // the notification is safe even when no WebView is running.
+                val mineKind = obj.optString("mineKind")
+                val from = obj.optString("from")
+                if (obj.optBoolean("mine") &&
+                    (mineKind == "MESSAGE" || mineKind == "GROUP_MSG") &&
+                    from.isNotEmpty() && from != selfFloID
+                ) {
+                    onMessage?.invoke(from)
+                }
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /** Queue one raw record line for the next WebView. Caller holds [pendingLock]. */
     private fun queueLocked(line: String) {
         pending.addLast(line)
         while (pending.size > MAX_PENDING) pending.removeFirst()
         persistPendingLocked()
     }
 
+    /** Send anything that was received while this client was away. */
     private fun replayPending(conn: WebSocket) {
         if (pending.isEmpty()) return
+
         val lines = pending.toList()
         pending.clear()
+
         var sent = 0
         for (line in lines) {
             try {
@@ -189,21 +322,25 @@ class LocalBridge(
                 break
             }
         }
+
         if (sent < lines.size) {
             for (i in sent until lines.size) pending.addLast(lines[i])
         }
         persistPendingLocked()
+
         Log.i(TAG, "replayed $sent pending record(s)")
     }
 
     private fun loadPending() {
         val file = outboxFile ?: return
+
         try {
             if (!file.exists()) return
             val lines = file.readLines().filter { it.isNotBlank() }
             synchronized(pendingLock) {
                 pending.clear()
                 for (line in lines.takeLast(MAX_PENDING)) pending.addLast(line)
+                if (lines.size > MAX_PENDING) persistPendingLocked()
             }
             Log.i(TAG, "restored ${pending.size} pending record(s)")
         } catch (t: Throwable) {
@@ -213,6 +350,7 @@ class LocalBridge(
 
     private fun persistPendingLocked() {
         val file = outboxFile ?: return
+
         try {
             if (pending.isEmpty()) {
                 if (file.exists()) file.delete()
@@ -221,30 +359,6 @@ class LocalBridge(
             }
         } catch (t: Throwable) {
             Log.e(TAG, "could not persist pending records", t)
-        }
-    }
-
-    /**
-     * Only the ordinary chat record ("MESSAGE") from another identity creates a
-     * system notification. Control records, receipts, group membership and the
-     * user's own echo stay silent.
-     */
-    private fun inspect(line: String) {
-        val obj = try {
-            JSONObject(line)
-        } catch (_: Throwable) {
-            return
-        }
-
-        when (obj.optString("op")) {
-            "ready" -> selfFloID = obj.optString("floID").ifBlank { null }
-            "record" -> {
-                val kind = obj.optString("kind")
-                val from = obj.optString("from")
-                if (kind.equals("message", ignoreCase = true) && from.isNotEmpty() && from != selfFloID) {
-                    onMessage?.invoke(from)
-                }
-            }
         }
     }
 

@@ -45,6 +45,23 @@ const {
 const PROTOCOL = 'ranchimall-p2p-v1';
 const MAX_PAYLOAD = 64 * 1024;
 
+// Wallet-control records (join handshake) must not wait behind a peer's whole chat history. The
+// main drain replays a peer's log strictly in order from 0; this lane fetches only the newest
+// entries, in parallel, and delivers just the control records addressed to us.
+const PRIORITY_PREFIX = '__WALLET_CTRL__:';
+const PRIORITY_WINDOW = 64;
+const PRIORITY_CHUNK = 16;
+const PRIORITY_TIMEOUT = 20000;
+
+// Connection liveness. A link can die without either side noticing (NAT rebind, phone sleep) and
+// Hyperswarm then keeps counting it as connected, so nothing redials. Each side pings on the
+// protocol channel and drops a link that has gone silent; the redial loop then re-establishes it.
+const HB_INTERVAL = 5000;
+const HB_TIMEOUT = 15000;
+const REDIAL_MIN_GAP = 8000;
+const REDIAL_WATCH_INTERVAL = 10000;
+const REDIAL_TARGET_WINDOW = 10 * 60 * 1000;
+
 class P2PEngine extends EventEmitter {
   /**
    * @param {object} opts
@@ -52,7 +69,7 @@ class P2PEngine extends EventEmitter {
    * @param {string} opts.pubKey   FLO compressed public key (hex)
    * @param {string} opts.dataDir  storage directory
    */
-  constructor({ floID, pubKey, dataDir, relayKeys = null }) {
+  constructor({ floID, pubKey, dataDir, relayKeys = null, heartbeatInterval = HB_INTERVAL, heartbeatTimeout = HB_TIMEOUT }) {
     super();
 
     if (!floID) throw new Error('floID is required');
@@ -62,6 +79,8 @@ class P2PEngine extends EventEmitter {
     this.floID = floID;
     this.pubKey = pubKey;
     this.dataDir = dataDir;
+    this.hbInterval = heartbeatInterval;
+    this.hbTimeout = heartbeatTimeout;
 
     // Storage peers this client will talk to. A relay key is public; being on
     // the list only lets it hold ciphertext, never read or forge anything.
@@ -79,6 +98,11 @@ class P2PEngine extends EventEmitter {
 
     this.peers = new Map();
     this.joined = new Set();
+    this.discoveries = new Map();
+    this.remoteKeys = new Map();
+    this.recentTargets = new Map();
+    this.lastRedial = new Map();
+    this.watchdog = null;
     this.trust = {};
     this.seen = { messages: {}, acks: {}, reads: {} };
 
@@ -178,6 +202,29 @@ class P2PEngine extends EventEmitter {
     }
   }
 
+  _dhtSnapshot() {
+    const dht = this.swarm && this.swarm.dht;
+    let nodes = null;
+    let listening = null;
+    let remoteAddress = null;
+    try { nodes = dht && dht.nodes && typeof dht.nodes.length === 'number' ? dht.nodes.length : null; } catch {}
+    try { listening = dht && dht.listening ? (typeof dht.listening.size === 'number' ? dht.listening.size : true) : null; } catch {}
+    try { remoteAddress = dht && typeof dht.remoteAddress === 'function' ? dht.remoteAddress() : null; } catch {}
+    return {
+      dhtOnline: !!(dht && dht.online),
+      dhtFirewalled: dht ? !!dht.firewalled : null,
+      dhtNodes: nodes,
+      dhtListening: listening,
+      dhtRemoteAddress: remoteAddress,
+      swarmConnections: this.swarm && this.swarm.connections && typeof this.swarm.connections.size === 'number' ? this.swarm.connections.size : null,
+      swarmPeers: this.swarm && this.swarm.peers && typeof this.swarm.peers.size === 'number' ? this.swarm.peers.size : null,
+      swarmExplicitPeers: this.swarm && this.swarm.explicitPeers && typeof this.swarm.explicitPeers.size === 'number' ? this.swarm.explicitPeers.size : null,
+      enginePeers: this.peers.size,
+      joinedTopics: this.joined.size,
+      discoveries: this.discoveries.size
+    };
+  }
+
   async _goOnline() {
     if (this.online) return;
 
@@ -185,10 +232,25 @@ class P2PEngine extends EventEmitter {
     this.swarm.on('connection', (conn, info) => this._onConnection(conn, info));
     this.swarm.on('error', (err) => this._log('swarm-error', { error: err.message }));
 
+    const dht = this.swarm.dht;
+    if (dht) {
+      this._log('dht-init', this._dhtSnapshot());
+      dht.on('network-change', () => this._log('dht-network-change', this._dhtSnapshot()));
+      let lastNetUpdateLog = 0;
+      dht.on('network-update', () => {
+        const now = Date.now();
+        if (now - lastNetUpdateLog > 30000) {
+          lastNetUpdateLog = now;
+          this._log('dht-network-update', this._dhtSnapshot());
+        }
+      });
+    }
+
     await this.joinPeer(this.floID);
 
     this.online = true;
-    this._log('online', { coreKey: this.coreKey });
+    this._startWatchdog();
+    this._log('online', { coreKey: this.coreKey, ...this._dhtSnapshot() });
   }
 
   /** Join the discovery topic of a FLO ID (self or a contact). */
@@ -202,6 +264,10 @@ class P2PEngine extends EventEmitter {
       server: true,
       client: true
     });
+    this.discoveries.set(floID, discovery);
+    let topicHex = null;
+    try { topicHex = inboxTopic(floID).toString('hex').slice(0, 16); } catch {}
+    this._log('join-topic', { floID, self: floID === this.floID, topic: topicHex, ...this._dhtSnapshot() });
 
     // The lookup is not reliably live until the announce has flushed.
     try {
@@ -215,6 +281,7 @@ class P2PEngine extends EventEmitter {
   }
 
   async close() {
+    if (this.watchdog) { clearInterval(this.watchdog); this.watchdog = null; }
     try {
       if (this.swarm) await this.swarm.destroy();
     } catch (e) { /* already gone */ }
@@ -242,6 +309,7 @@ class P2PEngine extends EventEmitter {
 
     this._markSeen(`self:${this.core.length - 1}`);
     this.joinPeer(to).catch(() => {});
+    if (to !== this.floID) this.recentTargets.set(to, Date.now());
 
     this.emit('sent', {
       seq: this.core.length - 1,
@@ -342,6 +410,8 @@ class P2PEngine extends EventEmitter {
 
         this.store.replicate(conn);
 
+        if (info && info.publicKey) this.remoteKeys.set(peer.floID, info.publicKey);
+
         this.peers.set(peer.floID, {
           core,
           index: 0,
@@ -349,7 +419,10 @@ class P2PEngine extends EventEmitter {
           conn,
           channel,
           floID: peer.floID,
-          pubKey: peer.pubKey
+          pubKey: peer.pubKey,
+          scanned: 0,
+          scanning: false,
+          rescan: false
         });
 
         this.emit('peer', {
@@ -362,8 +435,12 @@ class P2PEngine extends EventEmitter {
         });
         this._log('peer-verified', { floID: peer.floID });
 
-        core.on('append', () => this._drain(peer.floID));
+        core.on('append', () => {
+          this._drain(peer.floID);
+          this._scanPriority(peer.floID);
+        });
         this._drain(peer.floID);
+        this._scanPriority(peer.floID);
       } catch (err) {
         this._log('attach-failed', { error: err.message });
         conn.destroy();
@@ -415,6 +492,31 @@ class P2PEngine extends EventEmitter {
       }
     });
 
+    // Second message type on the channel (the first is the hello/relay message above). Peers that
+    // predate it ignore unknown types, and a link is only dropped for silence once the remote has
+    // proven it speaks the heartbeat, so mixed versions keep working.
+    let lastHeard = Date.now();
+    let heartbeatSeen = false;
+    const beat = channel.addMessage({
+      encoding: c.string,
+      onmessage: (m) => {
+        lastHeard = Date.now();
+        heartbeatSeen = true;
+        if (m === 'ping') { try { beat.send('pong'); } catch (e) { /* closing */ } }
+      }
+    });
+    const hbTimer = setInterval(() => {
+      if (conn.destroyed) { clearInterval(hbTimer); return; }
+      if (heartbeatSeen && Date.now() - lastHeard > this.hbTimeout) {
+        this._log('heartbeat-timeout', { floID: remote ? remote.floID : '', silentMs: Date.now() - lastHeard });
+        clearInterval(hbTimer);
+        conn.destroy();
+        return;
+      }
+      if (channel.opened) { try { beat.send('ping'); } catch (e) { /* closing */ } }
+    }, this.hbInterval);
+    if (hbTimer.unref) hbTimer.unref();
+
     channel.onopen = () => {
       message.send(JSON.stringify({
         t: 'hello',
@@ -429,6 +531,7 @@ class P2PEngine extends EventEmitter {
     channel.open();
 
     conn.on('close', () => {
+      clearInterval(hbTimer);
       if (!remote) return;
 
       const state = this.peers.get(remote.floID);
@@ -436,8 +539,76 @@ class P2PEngine extends EventEmitter {
         this.peers.delete(remote.floID);
         this.emit('peer', { floID: remote.floID, connected: false });
         this._log('peer-disconnected', { floID: remote.floID });
+        this._redial(remote.floID, 'closed');
       }
     });
+  }
+
+  /**
+   * Ask Hyperswarm to reconnect to a peer we should be talking to. Dials the peer's transport key
+   * directly (explicit peer, retried by Hyperswarm) and refreshes the discovery topics so a lookup
+   * does not have to wait for the next periodic refresh.
+   */
+  _redial(floID, reason) {
+    if (!this.swarm || this.swarm.destroyed || !floID || floID === this.floID) return;
+    if (this.peers.has(floID)) return;
+
+    const now = Date.now();
+    if (now - (this.lastRedial.get(floID) || 0) < REDIAL_MIN_GAP) return;
+    this.lastRedial.set(floID, now);
+    const key = this.remoteKeys.get(floID);
+    this._log('redial', {
+      floID,
+      reason,
+      hasRemoteKey: !!key,
+      remoteKey: key ? key.toString('hex').slice(0, 16) : null,
+      ...this._dhtSnapshot()
+    });
+
+    if (key) {
+      try {
+        this.swarm.joinPeer(key);
+        this._log('redial-joinPeer', { floID, key: key.toString('hex').slice(0, 16) });
+      } catch (e) {
+        this._log('redial-joinPeer-failed', { floID, error: e.message });
+      }
+    } else {
+      this._log('redial-no-key', { floID });
+    }
+    // A restarted or recipient-only engine may know the peer's transport key but
+    // never have joined that peer's inbox topic. Refresh alone cannot discover a
+    // topic that was never joined, so join it before refreshing.
+    if (!this.joined.has(floID)) {
+      this._log('redial-join-topic', { floID });
+      this.joinPeer(floID).catch((err) => this._log('redial-join-topic-failed', { floID, error: err.message }));
+    }
+    for (const id of [floID, this.floID]) {
+      const discovery = this.discoveries.get(id);
+      if (!discovery) {
+        this._log('redial-no-discovery', { floID, topic: id });
+        continue;
+      }
+      discovery.refresh({ client: true, server: true })
+        .then(() => this._log('redial-refresh-ok', { floID, topic: id, ...this._dhtSnapshot() }))
+        .catch((err) => this._log('redial-refresh-failed', { floID, topic: id, error: err.message, ...this._dhtSnapshot() }));
+    }
+  }
+
+  /** Periodically redial peers we have talked to (or sent to recently) that are not connected. */
+  _startWatchdog() {
+    if (this.watchdog) return;
+    this.watchdog = setInterval(() => {
+      if (!this.swarm || this.swarm.destroyed) return;
+      const now = Date.now();
+      const wanted = new Set(this.remoteKeys.keys());
+      for (const [id, at] of [...this.recentTargets.entries()]) {
+        if (now - at > REDIAL_TARGET_WINDOW) this.recentTargets.delete(id);
+        else wanted.add(id);
+      }
+      this._log('net-status', this._dhtSnapshot());
+      for (const id of wanted) this._redial(id, 'watchdog');
+    }, REDIAL_WATCH_INTERVAL);
+    if (this.watchdog.unref) this.watchdog.unref();
   }
 
   /**
@@ -567,6 +738,67 @@ class P2PEngine extends EventEmitter {
       if (state.core && state.index < state.core.length) {
         queueMicrotask(() => this._drain(floID));
       }
+    }
+  }
+
+  _isPriority(entry) {
+    const box = entry && typeof entry === 'object' ? entry.box : null;
+    return !!(box && box.plain && typeof box.plain === 'object' &&
+      box.plain.to === this.floID &&
+      typeof box.plain.payload === 'string' &&
+      box.plain.payload.startsWith(PRIORITY_PREFIX));
+  }
+
+  /**
+   * Fast lane: look at the newest entries of a peer's log (newest first, fetched in parallel) and
+   * deliver wallet-control records addressed to us right away. Everything else still goes through
+   * _drain in order, and _handleEntry's seen-set keeps both lanes from delivering a record twice.
+   */
+  async _scanPriority(floID) {
+    const state = this.peers.get(floID);
+    if (!state || !state.core) return;
+    if (state.scanning) { state.rescan = true; return; }
+
+    state.scanning = true;
+    let retryAt = null;
+
+    try {
+      do {
+        state.rescan = false;
+        const length = state.core.length;
+        const from = Math.max(state.scanned || 0, length - PRIORITY_WINDOW, 0);
+        state.scanned = length;
+
+        const indexes = [];
+        for (let i = length - 1; i >= from; i--) indexes.push(i);
+
+        for (let k = 0; k < indexes.length; k += PRIORITY_CHUNK) {
+          const chunk = indexes.slice(k, k + PRIORITY_CHUNK);
+          const entries = await Promise.all(chunk.map((i) =>
+            state.core.get(i, { timeout: PRIORITY_TIMEOUT }).catch(() => undefined)
+          ));
+
+          for (let j = 0; j < chunk.length; j++) {
+            const entry = entries[j];
+            if (entry === undefined) {
+              // block not available yet: look at it again rather than losing it
+              if (retryAt === null || chunk[j] < retryAt) retryAt = chunk[j];
+              continue;
+            }
+            if (this._isPriority(entry)) await this._handleEntry(floID, entry, chunk[j]);
+          }
+        }
+      } while (state.rescan);
+    } catch (err) {
+      this._log('priority-scan-failed', { floID, error: err.message });
+    } finally {
+      state.scanning = false;
+    }
+
+    if (retryAt !== null) {
+      state.scanned = Math.min(state.scanned, retryAt);
+      const timer = setTimeout(() => this._scanPriority(floID), 3000);
+      if (timer && timer.unref) timer.unref();
     }
   }
 

@@ -62,7 +62,7 @@
   // Direct-record types that must be carried peer to peer. CREATE_GROUP and
   // REVOKE_KEY are ordinary direct messages as far as the cloud was concerned;
   // they are sealed to one member, not to the group.
-  const DIRECT_TYPES = new Set(['MESSAGE', 'CREATE_GROUP', 'REVOKE_KEY']);
+  const DIRECT_TYPES = new Set(['MESSAGE', 'CREATE_GROUP', 'REVOKE_KEY', 'WALLET']);
 
   // Group-control types. All of them are sent to the group address and are
   // encrypted with the group key by messenger.js before they reach us.
@@ -77,12 +77,17 @@
     queue: [],
     pendingSends: [],
     ackWaiters: new Map(),
+    walletRequests: new Map(),
     // floID -> FLO public key, learned from the authenticated handshake.
     peerKeys: new Map(),
     // message id -> peer floID, so read receipts know where to go.
     msgPeers: new Map(),
     joins: new Set(),
     pendingJoins: new Set(),
+    // `${from}:${seq}` of records already handed to the messenger. The host
+    // can replay a record and, after an account switch, a stale engine can
+    // emit the same record again; neither may become a second message.
+    recordsSeen: new Set(),
     lastVc: 0,
     vcCounter: Math.floor(Math.random() * 1000),
     retry: 0,
@@ -105,7 +110,8 @@
       groupDelivered: 0,
       groupBuffered: 0,
       groupDropped: 0,
-      groupSends: 0
+      groupSends: 0,
+      duplicate: 0
     }
   };
 
@@ -518,7 +524,7 @@
         continue;
       }
       // Group records are already in the shape processData.group() expects.
-      if (item.group) deliverGroup(callback, item.record);
+      if (item.group) deliverGroup(callback, item.record, item.live);
       else deliverDirect(callback, item.item);
     }
 
@@ -526,6 +532,9 @@
   }
 
   function deliverDirect(callback, msg) {
+    if (typeof msg.payload === 'string' && msg.payload.startsWith('__WALLET_CTRL__:')) {
+      return
+    }
     const vc = nextVc();
     state.stats.delivered++;
 
@@ -544,6 +553,53 @@
       callback({ [vc]: record }, null);
     } catch (err) {
       warn('delivery handler failed:', (err && err.message) || err);
+      return;
+    }
+
+  }
+
+  /**
+   * Give the Bare bridge the account key (memory only) for host-side
+   * decryption. It never logs or persists it; it is cleared on disconnect.
+   */
+  async function registerKey() {
+    try {
+      let priv = floDapps && floDapps.user ? floDapps.user.private : null;
+      if (priv && typeof priv.then === 'function') priv = await priv;
+      if (typeof priv !== 'string' || !priv) return;
+      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+      state.ws.send(JSON.stringify({ op: 'registerKey', privateKey: priv }));
+    } catch (err) {
+      warn('could not register decryption key:', (err && err.message) || err);
+    }
+  }
+
+  /**
+   * Hand the group keys to the Bare bridge so it can open group envelopes and
+   * notify while the page is not running. Keys are memory-only in the worklet;
+   * the host mirrors them encrypted for restarts.
+   */
+  function registerGroups() {
+    try {
+      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+      const all = groups();
+      const keys = {};
+      for (const gid of Object.keys(all || {})) {
+        const g = all[gid];
+        if (g && typeof g.eKey === 'string' && g.eKey) keys[gid] = g.eKey;
+      }
+      state.ws.send(JSON.stringify({ op: 'registerGroups', groups: keys }));
+    } catch (err) {
+      warn('could not register group keys:', (err && err.message) || err);
+    }
+  }
+
+  function notifyHost(from) {
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      state.ws.send(JSON.stringify({ op: 'notify', from }));
+    } catch (err) {
+      warn('could not request notification:', (err && err.message) || err);
     }
   }
 
@@ -575,20 +631,25 @@
    * record under the same key and two members cannot both claim the same
    * `${groupID}|${vc}` slot for different messages.
    */
-  function deliverGroup(callback, record) {
+  function deliverGroup(callback, record, live = false) {
     state.stats.groupDelivered++;
 
     try {
       callback({ [record.vectorClock]: record }, null);
     } catch (err) {
       warn('group delivery handler failed:', (err && err.message) || err);
+      return;
     }
+
   }
 
   /** Tell the sender we stored their message. Also sealed, so it leaks nothing. */
   function sendReceipt(kind, peer, id) {
     const key = recipientKey(peer);
-    if (!key || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+    // Records replayed by the host right after the socket opens arrive before
+    // the session is authorized; the engine would reject a receipt then, so
+    // wait for `ready`. The UI still sends its read receipt once on screen.
+    if (!state.active || !key || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
 
     try {
       state.ws.send(JSON.stringify({
@@ -602,12 +663,39 @@
   }
 
   /**
+   * True when this exact engine record was already processed in this session.
+   * Keyed by the sender's core and the record index; bounded so a long-running
+   * session cannot grow without limit.
+   */
+  function isDuplicateRecord(rec) {
+    if (!rec || !rec.from || rec.seq === undefined || rec.seq === null) return false;
+
+    const key = `${rec.from}:${rec.seq}`;
+    if (state.recordsSeen.has(key)) return true;
+
+    state.recordsSeen.add(key);
+    if (state.recordsSeen.size > 2048) {
+      const oldest = state.recordsSeen.values().next().value;
+      state.recordsSeen.delete(oldest);
+    }
+    return false;
+  }
+
+  /**
    * A record from the engine. The engine cannot read it; this is the only place
    * it is opened, and only the holder of the private key can do so. Records
    * addressed to someone else simply fail to decrypt and are ignored.
    */
   function onRecord(rec) {
     state.stats.received++;
+
+    // Dedupe before decrypting: a replayed record and a record from a stale
+    // engine instance are identical, and delivering both produced a second
+    // notification (and would have produced a duplicate message).
+    if (isDuplicateRecord(rec)) {
+      state.stats.duplicate++;
+      return;
+    }
 
     const outer = rec.box || {};
 
@@ -644,6 +732,12 @@
       warn('received an unencrypted first message from', rec.from);
     }
 
+    if ((inner.t === 'MESSAGE' || inner.t === 'WALLET') && typeof inner.payload === 'string' &&
+        inner.payload.startsWith('__WALLET_CTRL__:')) {
+      if (inner.id) sendReceipt('ack', rec.from, inner.id)
+      return
+    }
+
     // MESSAGE is the ordinary chat record; CREATE_GROUP and REVOKE_KEY are
     // direct control records sent to a single member during a group handshake.
     const kind = typeof inner.t === 'string' ? inner.t : 'message';
@@ -657,7 +751,10 @@
         payload: inner.payload,
         ts: inner.ts,
         pubKey: rec.pubKey,
-        kind: type
+        kind: type,
+        // Records replayed by the host right after the socket opens are the
+        // backlog from while the UI was away; they must not ring again.
+        live: state.active
       });
 
       if (type === 'MESSAGE') sendReceipt('ack', rec.from, inner.id);
@@ -705,11 +802,11 @@
   function onGroupBlob(rec, blob) {
     const inner = openGroupBlob(blob);
     if (!inner) return bufferGroupBlob(rec, blob);
-    dispatchGroup(inner, rec.from, rec.pubKey, rec.order);
+    dispatchGroup(inner, rec.from, rec.pubKey, rec.order, state.active);
   }
 
   /** Turn a decrypted group envelope into the record messenger.js expects. */
-  function dispatchGroup(inner, from, pubKey, order) {
+  function dispatchGroup(inner, from, pubKey, order, live = false) {
     // Group history is ordered by local arrival (the bridge supplies a shared
     // order), not by the sender's clock. A "removed you" record that arrives
     // last must render last even if the admin's device clock is behind.
@@ -742,7 +839,7 @@
 
     const callback = state.inbox.get(inner.gid);
     if (!callback) {
-      state.queue.push({ receiverID: inner.gid, group: true, record });
+      state.queue.push({ receiverID: inner.gid, group: true, record, live });
       state.stats.queued++;
 
       // Bound the queue: a group whose inbox was closed (left/disabled) will
@@ -757,7 +854,7 @@
       return;
     }
 
-    deliverGroup(callback, record);
+    deliverGroup(callback, record, live);
   }
 
   function bufferGroupBlob(rec, blob) {
@@ -768,6 +865,7 @@
       blob,
       pubKey: rec.pubKey,
       order: rec.order,
+      live: state.active,
       at: Date.now()
     });
 
@@ -800,7 +898,7 @@
     for (const item of state.groupBuffer) {
       const inner = openGroupBlob(item.blob);
       if (inner) {
-        dispatchGroup(inner, item.from, item.pubKey, item.order);
+        dispatchGroup(inner, item.from, item.pubKey, item.order, item.live);
         continue;
       }
 
@@ -822,7 +920,10 @@
 
     let ws;
     try {
-      ws = new WebSocket(BRIDGE_URL);
+      const token = window.PeercloudNative && window.PeercloudNative.bridgeToken
+        ? window.PeercloudNative.bridgeToken()
+        : '';
+      ws = new WebSocket(token ? BRIDGE_URL + '/?t=' + token : BRIDGE_URL);
     } catch (err) {
       warn('could not open bridge socket:', (err && err.message) || err);
       return scheduleReconnect(floID, pubKey);
@@ -837,6 +938,7 @@
     };
 
     ws.onmessage = (event) => {
+      if (state.ws !== ws) return;
       let msg;
       try {
         msg = JSON.parse(event.data);
@@ -849,9 +951,15 @@
     ws.onerror = () => { /* onclose follows */ };
 
     ws.onclose = () => {
+      if (state.ws !== ws) return;
       if (state.active) warn('bridge disconnected');
       state.active = false;
       state.ws = null;
+      for (const waiter of state.walletRequests.values()) {
+        clearTimeout(waiter.timer)
+        try { waiter.reject(new Error('wallet bridge disconnected')) } catch {}
+      }
+      state.walletRequests.clear();
 
       // A bridge restart creates a fresh engine for this identity, with an
       // empty joined-topic set. Forget ours too, so the next `ready` re-joins
@@ -872,6 +980,29 @@
     setTimeout(() => {
       if (!state.closing) connect(floID, pubKey);
     }, delay);
+  }
+
+  function rebindIdentity (floID, pubKey) {
+    const old = state.ws;
+    state.floID = floID;
+    state.active = false;
+    state.ws = null;
+    for (const waiter of state.walletRequests.values()) {
+      clearTimeout(waiter.timer);
+      try { waiter.reject(new Error('account switched')); } catch {}
+    }
+    state.walletRequests.clear();
+    state.joins.clear();
+    state.pendingJoins.clear();
+    if (old) {
+      try {
+        if (old.readyState === WebSocket.OPEN) old.send(JSON.stringify({ op: 'logout' }));
+      } catch {}
+      try { old.close(); } catch {}
+      setTimeout(() => connect(floID, pubKey), 150);
+      return;
+    }
+    connect(floID, pubKey);
   }
 
   async function handleBridgeMessage(msg, floID, pubKey) {
@@ -924,6 +1055,11 @@
         flushPendingJoins();
         joinKnownPeers();
 
+        // Hand the account key to the Bare bridge so it can verify and notify
+        // incoming direct messages while this page is not running.
+        registerKey();
+        registerGroups();
+
         // The bridge can come up before rmMessenger.init() has finished. Calling
         // reconnectInbox() then throws on `_loaded.appendix.lastReceived`, so the
         // inbox must wait until the messenger has actually loaded its data.
@@ -932,6 +1068,7 @@
             await rmMessenger.reconnectInbox();
             // Groups/contacts are loaded by now; join their topics too.
             joinKnownPeers();
+            registerGroups();
             drainGroupBuffer();
           } else {
             warn('messenger did not finish loading; inbox registration deferred');
@@ -941,6 +1078,85 @@
         }
 
         notifyP2P('P2P messaging active');
+        return;
+      }
+
+      case 'wallet-progress': {
+        window.__walletProgress = window.__walletProgress || []
+        window.__walletProgress.push(msg.step)
+        try { console.log('[wallet] ' + msg.step) } catch {}
+        try {
+          if (window.walletUI && typeof window.walletUI.progress === 'function') window.walletUI.progress(msg.step)
+        } catch {}
+        try {
+          const detail = document.getElementById('admin_handoff_detail')
+          if (detail && typeof msg.step === 'string') {
+            if (msg.step.startsWith('admin-handoff-wallet ')) detail.textContent = 'Checking token ' + msg.step.slice('admin-handoff-wallet '.length).replace(' ', ' — ')
+            else if (msg.step.startsWith('admin-handoff-start ')) detail.textContent = 'Preparing ' + msg.step.slice('admin-handoff-start '.length) + ' token(s)…'
+          }
+        } catch {}
+        return
+      }
+
+      case 'wallet-list':
+      case 'wallet-state':
+      case 'wallet-members':
+      case 'wallet-search':
+      case 'wallet-promote-indexers':
+      case 'wallet-directory':
+      case 'wallet-public-debug':
+      case 'wallet-debug':
+      case 'wallet-reconnect':
+      case 'wallet-reset':
+      case 'wallet-repair':
+      case 'wallet-delete':
+      case 'wallet-session':
+      case 'wallet-create':
+      case 'wallet-issue':
+      case 'wallet-send':
+      case 'wallet-state-key':
+      case 'wallet-join-for':
+      case 'wallet-join':
+      case 'wallet-approve':
+      case 'wallet-new-writer':
+      case 'wallet-add-writer':
+      case 'wallet-note-add-role':
+      case 'wallet-set-role':
+      case 'wallet-writer-key':
+      case 'wallet-register-holder':
+      case 'wallet-admin-handoff':
+      case 'wallet-publish-code':
+      case 'wallet-publish-invite':
+      case 'wallet-invite':
+      case 'wallet-fetch-code':
+      case 'wallet-fetch-invite':
+      case 'wallet-error': {
+        const waiter = msg.requestId && state.walletRequests.get(msg.requestId)
+        if (!waiter) return
+        clearTimeout(waiter.timer)
+        state.walletRequests.delete(msg.requestId)
+        if (msg.op === 'wallet-error') waiter.reject(new Error(msg.error || 'wallet request failed'))
+        else if (waiter.list) {
+          waiter.resolve({
+            wallets: msg.wallets || [],
+            role: msg.role || 'holder',
+            adminId: msg.adminId || null,
+            needsInvite: !!msg.needsInvite
+          })
+        } else if (waiter.op === 'wallet-invite') {
+          waiter.resolve({ code: msg.inviteCode || '', expiresAt: msg.expiresAt || 0 })
+        } else if (waiter.op === 'wallet-join') {
+          waiter.resolve({ wallet: msg.wallet || null, requestCode: msg.requestCode || '' })
+        } else waiter.resolve(msg.wallet || msg)
+        return
+      }
+
+      case 'wallet-event': {
+        window.__walletEventCount = (window.__walletEventCount || 0) + 1;
+        window.__walletEventKind = msg.kind || null;
+        if (window.walletUI && typeof window.walletUI.refresh === 'function') {
+          window.walletUI.refresh(msg.kind)
+        }
         return;
       }
 
@@ -1162,6 +1378,22 @@
 
   installShims();
 
+  // Signing in with another account happens inside the same WebView. The
+  // adapter must follow that change or it keeps talking to the previous
+  // account's Bare session (including that account's wallet list).
+  setInterval(() => {
+    if (state.closing) return;
+    try {
+      if (typeof floDapps === 'undefined' || !floDapps.user) return;
+      const floID = floDapps.user.id;
+      const pubKey = floDapps.user.public;
+      if (floID && pubKey && state.floID && floID !== state.floID) {
+        log('identity changed:', floID);
+        rebindIdentity(floID, pubKey);
+      }
+    } catch {}
+  }, 1000);
+
   waitForIdentity().then(({ floID, pubKey }) => {
     log('identity detected:', floID);
     // The app never stores its own public key in `user.pubKeys`, but
@@ -1176,9 +1408,119 @@
   // New contacts and groups can appear long after startup. Re-scan periodically
   // so their topics get joined without a refresh; joinPeers() ignores repeats.
   const joinSweep = setInterval(() => {
-    if (state.active) joinKnownPeers();
+    if (state.active) {
+      joinKnownPeers();
+      registerGroups();
+    }
   }, 60000);
   if (joinSweep && typeof joinSweep.unref === 'function') joinSweep.unref();
+
+  function waitForBridge (timeout = 15000) {
+    if (state.active) return Promise.resolve()
+    return new Promise((resolve, reject) => {
+      const started = Date.now()
+      const timer = setInterval(() => {
+        if (state.active) {
+          clearInterval(timer)
+          resolve()
+        } else if (Date.now() - started > timeout) {
+          clearInterval(timer)
+          reject(new Error('wallet bridge is not ready'))
+        }
+      }, 200)
+    })
+  }
+
+  function canonicalJson (value) {
+    if (value === null || typeof value !== 'object') return JSON.stringify(value)
+    if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']'
+    const keys = Object.keys(value).sort()
+    return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalJson(value[k])).join(',') + '}'
+  }
+
+  async function localWalletJoin (code, forcedWriterKey) {
+    const prefix = 'ranchimall-wallet:2:'
+    if (typeof code !== 'string' || !code.startsWith(prefix)) throw new Error('invalid invite code')
+    const b64 = code.slice(prefix.length).replace(/-/g, '+').replace(/_/g, '/')
+    const binary = atob(b64.padEnd(Math.ceil(b64.length / 4) * 4, '='))
+    const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0))
+    if (bytes.length < 37) throw new Error('invalid invite code')
+    const exp = ((bytes[32] << 24) | (bytes[33] << 16) | (bytes[34] << 8) | bytes[35]) >>> 0
+    if (exp < Math.floor(Date.now() / 1000)) throw new Error('this invite has expired')
+    const key = Array.from(bytes.subarray(0, 32)).map((b) => b.toString(16).padStart(2, '0')).join('')
+    const assetLen = bytes[36]
+    const asset = new TextDecoder().decode(bytes.subarray(37, 37 + assetLen))
+
+    let writerKey = forcedWriterKey
+    if (!writerKey) {
+      const random = crypto.getRandomValues(new Uint8Array(32))
+      writerKey = Array.from(random).map((b) => b.toString(16).padStart(2, '0')).join('')
+    }
+
+    let priv = floDapps && floDapps.user ? floDapps.user.private : null
+    if (priv && typeof priv.then === 'function') priv = await priv
+    if (typeof priv !== 'string' || !priv) throw new Error('wallet key is not available')
+    const account = state.floID
+    const pubKey = selfPubKey()
+    const statement = canonicalJson({
+      domain: 'ranchimall-ledger-bind-v1',
+      ledgerKey: key,
+      account,
+      publicKey: pubKey,
+      writerKey
+    })
+    const sig = floCrypto.signData(statement, priv)
+    const join = { k: key, w: writerKey, a: account, p: pubKey, s: sig, n: asset }
+    return {
+      code: 'ranchimall-join:1:' + btoa(JSON.stringify(join)),
+      key,
+      asset,
+      writerKey
+    }
+  }
+
+  async function signWalletInvite (payload) {
+    let priv = floDapps && floDapps.user ? floDapps.user.private : null
+    if (priv && typeof priv.then === 'function') priv = await priv
+    if (typeof priv !== 'string' || !priv) throw new Error('wallet key is not available')
+    const body = {
+      ...payload,
+      admin: state.floID,
+      pubKey: selfPubKey(),
+      signer: state.floID
+    }
+    const sig = floCrypto.signData(canonicalJson({ domain: 'ranchimall-ledger-v1', body }), priv)
+    return { ...body, sig }
+  }
+
+  async function walletRequest(op, payload = {}) {
+    await waitForBridge()
+    return new Promise((resolve, reject) => {
+      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+        return reject(new Error('wallet bridge is not connected'))
+      }
+      const requestId = 'wallet-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+      const waitMs = ['wallet-admin-handoff'].includes(op)
+        ? 300000
+        : (['wallet-join','wallet-approve','wallet-issue','wallet-send','wallet-create','wallet-add-writer','wallet-join-for','wallet-state-key','wallet-writer-key','wallet-publish-invite','wallet-fetch-invite','wallet-publish-code','wallet-fetch-code'].includes(op) ? 90000 : 20000)
+      const timer = setTimeout(() => {
+        state.walletRequests.delete(requestId)
+        reject(new Error('wallet request timed out'))
+      }, waitMs)
+      state.walletRequests.set(requestId, {
+        resolve, reject, timer,
+        op,
+        list: op === 'wallet-list'
+      })
+      try {
+        state.ws.send(JSON.stringify({ op, requestId, ...payload }))
+      } catch (err) {
+        clearTimeout(timer)
+        state.walletRequests.delete(requestId)
+        reject(err)
+      }
+    })
+  }
 
   window.rmp2p = {
     get active() { return state.active; },
@@ -1216,6 +1558,59 @@
       state.ws.send(JSON.stringify({ op: 'join', peers: [].concat(peers) }));
       return true;
     },
+    wallet: {
+      list: async () => {
+        const result = await walletRequest('wallet-list')
+        if (!result || result.role === 'issuer') return result
+        const me = state.floID
+        result.wallets = (result.wallets || []).filter((w) => w.account === me)
+        result.needsInvite = result.wallets.length === 0
+        return result
+      },
+      state: (walletId) => walletRequest('wallet-state', { walletId }),
+      members: (walletId) => walletRequest('wallet-members', { walletId }),
+      debug: (walletId) => walletRequest('wallet-debug', { walletId }),
+      reconnect: (walletId) => walletRequest('wallet-reconnect', { walletId }),
+      resetWallet: (walletId) => walletRequest('wallet-reset', { walletId }),
+      repairWallet: (walletId) => walletRequest('wallet-repair', { walletId }),
+      deleteWallet: (walletId) => walletRequest('wallet-delete', { walletId, confirm: 'DELETE_WALLET' }),
+      session: () => walletRequest('wallet-session', {}),
+      create: (data) => walletRequest('wallet-create', data),
+      issue: (walletId, amount) => walletRequest('wallet-issue', { walletId, amount }),
+      invite: (walletId) => walletRequest('wallet-invite', { walletId }),
+      join: (code) => walletRequest('wallet-join', { code }),
+      localJoin: (code, writerKey) => localWalletJoin(code, writerKey),
+      registerHolder: (data) => walletRequest('wallet-register-holder', data),
+      newWriter: () => walletRequest('wallet-new-writer'),
+      stateByKey: (key, asset, name, writerKey, writerSecret) => walletRequest('wallet-state-key', { key, asset, name, writerKey, writerSecret }),
+      joinForWallet: (key, asset) => walletRequest('wallet-join-for', { key, asset }),
+      writerCoreKey: (publicKey) => walletRequest('wallet-writer-key', { publicKey }),
+      addWriterToBase: (walletId, writerKey, account, pubKey) => walletRequest('wallet-add-writer', { walletId, writerKey, account, pubKey }),
+      noteAddRole: (walletId, account, role) => walletRequest('wallet-note-add-role', { walletId, account, role }),
+      setRole: (walletId, account, role) => walletRequest('wallet-set-role', { walletId, account, role }),
+      search: (floID) => walletRequest('wallet-search', { floID }),
+      promoteIndexers: () => walletRequest('wallet-promote-indexers', {}),
+      directory: () => walletRequest('wallet-directory', {}),
+      publicDebug: (key) => walletRequest('wallet-public-debug', { key }),
+      publishCode: (code, request) => walletRequest('wallet-publish-code', { code, request }),
+      publishInvite: (code, invite) => walletRequest('wallet-publish-invite', { code, invite }),
+      fetchInvite: (code) => walletRequest('wallet-fetch-invite', { code }),
+      fetchCode: (code) => walletRequest('wallet-fetch-code', { code }),
+      sendControl: (to, payload) => {
+        if (!recipientKey(to)) {
+          return Promise.reject(new Error('Recipient public key is unknown. Message them once first.'))
+        }
+        return floCloudAPI.sendApplicationData(
+          '__WALLET_CTRL__:' + JSON.stringify(payload),
+          'WALLET',
+          { receiverID: to }
+        )
+      },
+      approve: (code) => walletRequest('wallet-approve', { code }),
+      send: (walletId, to, amount) => walletRequest('wallet-send', { walletId, to, amount }),
+      handoffAdmin: () => walletRequest('wallet-admin-handoff', {}),
+      signInvite: (payload) => signWalletInvite(payload)
+    },
     markRead(messageId) {
       const peer = state.msgPeers.get(messageId);
       if (!peer) return false;
@@ -1224,7 +1619,13 @@
     },
     disconnect() {
       state.closing = true;
-      if (state.ws) state.ws.close();
+      if (state.ws) {
+        // Explicit sign-out: tell the host to forget the decryption key and
+        // the session. A plain socket close (activity destroyed) must NOT do
+        // this, or background notifications would stop.
+        try { state.ws.send(JSON.stringify({ op: 'logout' })); } catch { /* closing */ }
+        state.ws.close();
+      }
     }
   };
 

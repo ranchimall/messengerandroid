@@ -8,5 +8,7 @@ local.properties
 /app/src/main/jniLibs/
 /tools/node_modules/
 /tools/.npm-cache/
-/tools/package.json
-/tools/package-lock.json
+
+# Release signing — never commit the keystore or its passwords.
+keystore.properties
+keystore/

@@ -1,0 +1,12 @@
+{
+  "name": "peercloud-android-tools",
+  "version": "1.0.0",
+  "private": true,
+  "description": "bare-pack and bare-link used by scripts/build-bare.sh",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "bare-link": "4.5.0",
+    "bare-pack": "3.2.1"
+  }
+}
