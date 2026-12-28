@@ -19,9 +19,11 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import to.holepunch.bare.kit.Ipc
 import to.holepunch.bare.kit.Worklet
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -36,11 +38,13 @@ class BareService : Service() {
     private var worklet: Worklet? = null
     private var ipc: Ipc? = null
     private var bridge: LocalBridge? = null
-    private val messageId = AtomicInteger(1000)
+    private val messageCounts = ConcurrentHashMap<String, AtomicInteger>()
+    private lateinit var credentials: CredentialStore
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        credentials = CredentialStore(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -58,7 +62,15 @@ class BareService : Service() {
                         worklet = w
                         ipc = channel
 
-                        val local = LocalBridge(channel, scope, { from -> notifyMessage(from) }, File(filesDir, "ws-outbox.log"))
+                        var localRef: LocalBridge? = null
+                        val local = LocalBridge(
+                            channel,
+                            scope,
+                            File(filesDir, PENDING_RECORDS_FILE),
+                            credentials,
+                            onBareReady = { localRef?.let { restoreSession(it) } }
+                        ) { from -> notifyMessage(from) }
+                        localRef = local
                         bridge = local
                         local.start()
 
@@ -92,6 +104,33 @@ class BareService : Service() {
         return START_STICKY
     }
 
+    /**
+     * The Bare side signals that it is ready for IPC. If a previous session
+     * was persisted, hand it back so the engine can come online (and decrypt
+     * notifications) even though no WebView exists.
+     */
+    private fun restoreSession(bridge: LocalBridge) {
+        val raw = credentials.load() ?: return
+
+        try {
+            val saved = JSONObject(raw)
+            val floID = saved.optString("floID")
+            val privateKey = saved.optString("privateKey")
+            if (floID.isBlank() || privateKey.isBlank()) return
+
+            val restore = JSONObject()
+                .put("op", "restoreSession")
+                .put("floID", floID)
+                .put("privateKey", privateKey)
+            saved.optJSONObject("groups")?.let { restore.put("groups", it) }
+
+            bridge.sendToBare(restore.toString())
+            Log.i(TAG, "restoring background session for $floID")
+        } catch (t: Throwable) {
+            Log.e(TAG, "could not restore session", t)
+        }
+    }
+
     private fun startAsForeground(text: String) {
         val open = PendingIntent.getActivity(
             this,
@@ -108,7 +147,12 @@ class BareService : Service() {
             .setOngoing(true)
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            // specialUse is not subject to the Android 15 six-hour dataSync
+            // timeout, so a long-lived foreground service can keep the P2P
+            // engine online between messages.
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
             startForeground(NOTIFICATION_ID, notification)
@@ -133,9 +177,15 @@ class BareService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        // A stable id per sender (the same value is the PendingIntent request
+        // code) means a flood of messages becomes one updating notification per
+        // conversation instead of one notification per message.
+        val count = messageCounts.computeIfAbsent(from) { AtomicInteger() }.incrementAndGet()
+
         val notification = Notification.Builder(this, MESSAGES_CHANNEL_ID)
             .setContentTitle(getString(R.string.app_name))
             .setContentText(getString(R.string.notification_new_message, from.take(10) + "…"))
+            .setNumber(count)
             .setSmallIcon(R.drawable.ic_stat_ranchimall)
             .setContentIntent(open)
             .setAutoCancel(true)
@@ -145,7 +195,7 @@ class BareService : Service() {
             .setWhen(System.currentTimeMillis())
             .build()
 
-        getSystemService(NotificationManager::class.java).notify(messageId.incrementAndGet(), notification)
+        getSystemService(NotificationManager::class.java).notify(from.hashCode(), notification)
     }
 
     private fun createNotificationChannel() {
@@ -188,6 +238,7 @@ class BareService : Service() {
         private const val CHANNEL_ID = "peercloud-bare"
         private const val MESSAGES_CHANNEL_ID = "messages"
         private const val NOTIFICATION_ID = 1
+        private const val PENDING_RECORDS_FILE = "pending-records.jsonl"
         private const val BUNDLE = "app.bundle"
         private const val MAX_ENGINE_ATTEMPTS = 3
     }

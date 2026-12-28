@@ -1,7 +1,22 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+// Release signing lives outside the source tree: keystore.properties is
+// gitignored and points at keystore/ranchimall-release.jks. Keeping one stable
+// key matters — Android treats every signature as a different app, and a
+// signed release build (debuggable=false) is also far less likely to trip
+// Play Protect than a debug APK.
+val keystorePropertiesFile = rootProject.file("keystore.properties")
+val keystoreProperties = Properties().apply {
+    if (keystorePropertiesFile.exists()) {
+        keystorePropertiesFile.inputStream().use { load(it) }
+    }
+}
+val hasReleaseSigning = keystorePropertiesFile.exists()
 
 android {
     namespace = "com.ranchimall.peercloud"
@@ -12,17 +27,31 @@ android {
         // Bare Kit 3 requires Android 10 / API 29.
         minSdk = 29
         targetSdk = 35
-        versionCode = 15
-        versionName = "0.2.5-baseline"
+        versionCode = 273
+        versionName = "0.9.39-wallet"
 
         ndk {
             abiFilters += "arm64-v8a"
         }
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = rootProject.file(keystoreProperties.getProperty("storeFile"))
+                storePassword = keystoreProperties.getProperty("storePassword")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 

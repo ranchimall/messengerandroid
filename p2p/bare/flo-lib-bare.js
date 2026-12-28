@@ -24,6 +24,24 @@ function randomFillSync(buf) {
   return buf
 }
 
+/**
+ * Run the scripts against `sandbox` without `with`, which stops the JS engine
+ * from optimising every variable lookup (about 10x slower ECDSA). Each sandbox
+ * property, and each name lib.js assigns on GLOBAL, becomes a real local
+ * variable that stays in sync with the sandbox through an accessor.
+ */
+function runInSandbox(sandbox, scripts) {
+  const names = new Set(Object.keys(sandbox))
+  for (const code of scripts) {
+    for (const match of code.matchAll(/\bGLOBAL\.([A-Za-z_$][\w$]*)\s*=(?!=)/g)) names.add(match[1])
+  }
+
+  const bindings = [...names].map((n) => `var ${n} = sandbox.${n};
+Object.defineProperty(sandbox, '${n}', { enumerable: true, configurable: true, get: function () { return ${n} }, set: function (v) { ${n} = v } });`)
+
+  new Function('sandbox', `${bindings.join('\n')}\n${scripts.join('\n;\n')}`)(sandbox)
+}
+
 function loadFloCrypto() {
   if (cached) return cached
 
@@ -96,15 +114,15 @@ function loadFloCrypto() {
   sandbox.globalThis = sandbox
   sandbox.global = sandbox
 
-  function run(code) {
-    const fn = new Function('sandbox', `with (sandbox) {\n${code}\n}`)
-    fn(sandbox)
-  }
-
-  run(src.lib)
-  run(src.floCrypto)
+  runInSandbox(sandbox, [src.lib, src.floCrypto])
 
   cached = sandbox.floCrypto
+
+  // The bridge also needs the symmetric cipher for group envelopes (the same
+  // Crypto.AES instance the browser app uses).
+  if (sandbox.Crypto && sandbox.Crypto.AES) {
+    cached.aesDecrypt = (data, key) => sandbox.Crypto.AES.decrypt(data, key)
+  }
 
   if (!cached || typeof cached.signData !== 'function') {
     throw new Error('floCrypto failed to load under Bare')

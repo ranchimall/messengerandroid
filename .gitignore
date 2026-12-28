@@ -1,9 +1,14 @@
+# dependencies / caches
 node_modules/
 .npm-cache/
 **/node_modules/
+**/.npm-cache/
 .tmp/
 **/.tmp/
+.pnpm-store/
 *.log
+
+# Android / Gradle
 **/build/
 **/.gradle/
 **/local.properties
@@ -14,11 +19,17 @@ node_modules/
 **/app.bundle
 *.apk
 *.aab
-*.zip
+
+# generated / local data
 dist/
-deploy/
 identities/
 chat-data/
+*.zip
+
+# OS / editor
 .DS_Store
 .idea/
 *.iml
+
+# separate baseline repo
+/pre-wallet-baseline/

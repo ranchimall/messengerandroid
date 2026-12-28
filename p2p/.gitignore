@@ -12,3 +12,6 @@ test/*
 !test/engine-group-test.js
 
 relay-data/
+
+# Ledger PoC scratch storage
+ledger/.tmp/
