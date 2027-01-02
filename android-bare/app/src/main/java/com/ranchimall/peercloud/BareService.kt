@@ -45,12 +45,14 @@ class BareService : Service() {
         super.onCreate()
         createNotificationChannel()
         credentials = CredentialStore(this)
+        AuditLog.append("bare-service-start")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startAsForeground(getString(R.string.notification_running))
 
         if (worklet == null) {
+            AuditLog.append("bare-worklet-starting")
             scope.launch {
                 var attempt = 0
 
@@ -83,6 +85,12 @@ class BareService : Service() {
                         // all until the next cold start. Retry instead, and release
                         // the previous attempt before trying again.
                         Log.e(TAG, "Bare worklet failed (attempt $attempt)", t)
+                        AuditLog.append(
+                            "bare-worklet-failed",
+                            JSONObject()
+                                .put("attempt", attempt)
+                                .put("error", "${t.javaClass.simpleName}: ${t.message ?: ""}".take(320))
+                        )
                         bridge?.stop()
                         bridge = null
                         ipc = null
@@ -98,6 +106,7 @@ class BareService : Service() {
                 }
 
                 Log.e(TAG, "giving up on the Bare engine after $attempt attempts")
+                AuditLog.append("bare-engine-gave-up", JSONObject().put("attempts", attempt))
             }
         }
 
@@ -110,13 +119,21 @@ class BareService : Service() {
      * notifications) even though no WebView exists.
      */
     private fun restoreSession(bridge: LocalBridge) {
-        val raw = credentials.load() ?: return
+        val raw = credentials.load()
+        if (raw == null) {
+            AuditLog.append("session-restore-skipped", JSONObject().put("reason", "no credentials"))
+            return
+        }
+        AuditLog.append("session-restore-start")
 
         try {
             val saved = JSONObject(raw)
             val floID = saved.optString("floID")
             val privateKey = saved.optString("privateKey")
-            if (floID.isBlank() || privateKey.isBlank()) return
+            if (floID.isBlank() || privateKey.isBlank()) {
+                AuditLog.append("session-restore-failed", JSONObject().put("reason", "incomplete credentials"))
+                return
+            }
 
             val restore = JSONObject()
                 .put("op", "restoreSession")
@@ -125,9 +142,14 @@ class BareService : Service() {
             saved.optJSONObject("groups")?.let { restore.put("groups", it) }
 
             bridge.sendToBare(restore.toString())
+            AuditLog.append("session-restore-ok", JSONObject().put("floID", floID))
             Log.i(TAG, "restoring background session for $floID")
         } catch (t: Throwable) {
             Log.e(TAG, "could not restore session", t)
+            AuditLog.append(
+                "session-restore-failed",
+                JSONObject().put("error", "${t.javaClass.simpleName}: ${t.message ?: ""}".take(320))
+            )
         }
     }
 
@@ -223,6 +245,7 @@ class BareService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        AuditLog.append("bare-service-destroy")
         bridge?.stop()
         scope.cancel()
         try {

@@ -18,6 +18,48 @@
             adminID: "FMRsefPydWznGWneLqi4ABeQAJeFvtS3aQ"
         }
     </script>
+    <script>
+        (function () {
+            function cleanAuditFields(fields) {
+                try {
+                    return JSON.stringify(fields || {});
+                } catch (_) {
+                    return '{}';
+                }
+            }
+            window.auditLogEvent = function (event, fields) {
+                try {
+                    if (window.PeercloudNative && typeof window.PeercloudNative.auditEvent === 'function') {
+                        window.PeercloudNative.auditEvent(String(event || 'ui-event'), cleanAuditFields(fields));
+                    }
+                } catch (_) {}
+            };
+            window.addEventListener('error', function (e) {
+                window.auditLogEvent('js-error', {
+                    message: e && e.message ? e.message : String((e && e.error) || ''),
+                    source: e && e.filename ? e.filename : '',
+                    line: e && e.lineno ? e.lineno : 0,
+                    column: e && e.colno ? e.colno : 0,
+                    stack: e && e.error && e.error.stack ? e.error.stack : ''
+                });
+            });
+            window.addEventListener('unhandledrejection', function (e) {
+                var reason = e ? e.reason : null;
+                window.auditLogEvent('unhandled-rejection', {
+                    message: reason && reason.message ? reason.message : String(reason || ''),
+                    stack: reason && reason.stack ? reason.stack : ''
+                });
+            });
+            window.auditLogFailure = function (event, err, extra) {
+                var reason = err && err.message ? err.message : String(err || '');
+                window.auditLogEvent(event, Object.assign({
+                    name: err && err.name ? err.name : '',
+                    error: reason,
+                    stack: err && err.stack ? err.stack : ''
+                }, extra || {}));
+            };
+        })();
+    </script>
     <script src="https://unpkg.com/uhtml@3.0.1/es.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/xrpl@2.7.0/build/xrpl-latest-min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/tweetnacl@1.0.3/nacl.min.js"></script>
@@ -69,6 +111,7 @@
         async function onLoadStartUp() {
             routeTo('loading')
             document.body.classList.remove('hidden')
+            if (window.auditLogEvent) window.auditLogEvent('startup-start', {})
 
             floDapps.setCustomPrivKeyInput(getSignedIn)
             getRef('emoji_picker').shadowRoot.append(style);
@@ -139,6 +182,12 @@
                     // Note: Cardano (ADA) address will be derived from private key later
                 }
                 document.querySelectorAll('.user-profile-id').forEach(el => el.textContent = floGlobals.myFloID)
+                if (window.auditLogEvent) {
+                    window.auditLogEvent('identity-derived', {
+                        floID: floGlobals.myFloID,
+                        activeChain: activeChain || 'FLO'
+                    })
+                }
                 //load messages from IDB and render them
                 console.log(`Loading Data! Please Wait...`)
                 //Set UI render functions
@@ -250,7 +299,13 @@
                     setBgImage();
                     routeTo(window.location.hash, { firstLoad: true })
                     floGlobals.loaded = true;
+                    if (window.auditLogEvent) {
+                        window.auditLogEvent('signin-success', { floID: floGlobals.myFloID })
+                        window.auditLogEvent('first-screen-loaded', { floID: floGlobals.myFloID })
+                    }
+                    if (typeof window.refreshAuditAccess === 'function') window.refreshAuditAccess()
                 }).catch(error => {
+                    if (window.auditLogFailure) window.auditLogFailure('signin-failed', error, { source: 'startup' })
                     let isBrave = navigator.brave !== undefined
                     if (error === 'Cloud offline') {
                         // document.body.prepend(document.createElement('adblocker-warning'))
@@ -262,6 +317,7 @@
                     }
                 })
             } catch (e) {
+                if (window.auditLogFailure) window.auditLogFailure('signin-failed', e, { source: 'startup' })
                 notify(e, "error")
             }
         }
@@ -722,6 +778,7 @@
                 <a class="sidebar-item interactive" href="#/settings/blocked">Blocked</a>
                 <a class="sidebar-item interactive" href="#/settings/backup">backup & restore</a>
                 <a class="sidebar-item interactive" href="#/settings/about">About</a>
+                <a class="sidebar-item interactive hidden" id="audit_link" href="#/settings/audit">Audit log</a>
             </aside>
             <div id="settings_panel" class=" hide-on-mobile">
                 <header id="settings_header" class="flex flex-direction-column gap-0-5 hide-on-desktop">
@@ -859,7 +916,19 @@
                         <p>Created by RanchiMall, a Blockchain incorporated entity</p>
                     </section>
                     <section class="card">
-                        <p id="about_app_version">Version 0.9.39</p>
+                        <p id="about_app_version">Version 0.9.44</p>
+                    </section>
+                </div>
+                <div id="audit" class="panel grid gap-0-5 hidden">
+                    <section class="grid gap-1 card">
+                        <h4>Application audit log</h4>
+                        <p>Export app events for troubleshooting: sign-in, sync, wallet, backup and crash records. No private keys or secrets are logged.</p>
+                        <div class="flex gap-0-5" style="flex-wrap: wrap;">
+                            <button class="button button--primary" id="export_audit_log">Export logs</button>
+                            <button class="button" id="copy_audit_log">Copy logs</button>
+                            <button class="button button--danger" id="clear_audit_log">Clear logs</button>
+                        </div>
+                        <span id="audit_info"></span>
                     </section>
                 </div>
             </div>
@@ -3218,6 +3287,8 @@
                         location.hash = floGlobals.isPrivKeySecured ? '#/sign_in' : `#/landing`;
                     }
                     getRef('sign_in_button').onclick = async () => {
+                        try {
+                        if (window.auditLogEvent) window.auditLogEvent('signin-start', { method: 'new', secured: !!floGlobals.isPrivKeySecured });
                         let privateKey = getRef('private_key_field').value.trim();
                         // For users who prefix their hex keys with 0x
                         if (privateKey.startsWith('0x')) privateKey = privateKey.substring(2);
@@ -3329,11 +3400,28 @@
                         if (floGlobals.isPrivKeySecured) {
                             floGlobals._loginPassword = privateKey;
                         }
+                        if (window.auditLogEvent) {
+                            window.auditLogEvent('signin-key-parse', { ok: true, chain: activeChain || 'FLO' });
+                        }
                         resolve(privateKey);
                         getRef('private_key_field').value = '';
                         routeTo('loading');
+                        } catch (err) {
+                            window._loginFailureCount = (window._loginFailureCount || 0) + 1;
+                            if (window.auditLogEvent) window.auditLogEvent('signin-key-parse', {
+                                ok: false,
+                                error: err && err.message ? err.message : String(err)
+                            });
+                            if (window.auditLogFailure) window.auditLogFailure('signin-failed', err, {
+                                method: 'new',
+                                failures: window._loginFailureCount
+                            });
+                            if (window.auditLogEvent) window.auditLogEvent('login-failure-count', { count: window._loginFailureCount });
+                            notify('Sign in failed: ' + (err && err.message ? err.message : String(err)), 'error');
+                        }
                     };
                     getRef('sign_up_button').onclick = () => {
+                        if (window.auditLogEvent) window.auditLogEvent('signin-start', { method: 'new', generated: true });
                         resolve(getRef('keys_generator').keys.privKey);
                         getRef('keys_generator').clearKeys();
                         routeTo('loading');
@@ -3363,23 +3451,40 @@
             if (overlay) overlay.style.display = show ? 'flex' : 'none'
         }
         async function clearCredentials() {
+            if (window.auditLogEvent) window.auditLogEvent('logout-start', { floID: floGlobals.myFloID || '' })
             let handoffShownAt = 0
-            if (window.rmp2p && window.rmp2p.floID === WALLET_ADMIN_FLO_ID) {
+            const signingInAdmin = String((window.rmp2p && window.rmp2p.floID) || floGlobals.myFloID || '') === WALLET_ADMIN_FLO_ID
+            if (signingInAdmin) {
                 handoffShownAt = Date.now()
                 setAdminHandoffOverlay(true, 'Keep this app open. Preparing admin wallet backup…', 'Publishing admin token data…')
                 try {
-                    if (!window.rmp2p.wallet || typeof window.rmp2p.wallet.handoffAdmin !== 'function')
-                        throw new Error('admin handoff is not available in this build')
+                    if (!window.rmp2p || !window.rmp2p.wallet || typeof window.rmp2p.wallet.handoffAdmin !== 'function')
+                        throw new Error('admin handoff is not available yet. Wait for the app to connect and try again.')
                     const result = await window.rmp2p.wallet.handoffAdmin()
                     const handoff = result && result.handoff
                     if (!handoff || handoff.ok !== true) {
                         const parts = []
-                        if (handoff && handoff.missing) parts.push(handoff.missing + ' wallet(s) missing local data')
+                        if (handoff && handoff.missing) parts.push(handoff.missing + ' wallet(s) not confirmed on another phone')
                         if (handoff && handoff.pending) parts.push(handoff.pending + ' wallet(s) not current')
                         if (handoff && handoff.failed) parts.push(handoff.failed + ' wallet(s) failed to back up')
-                        throw new Error(parts.length ? parts.join('; ') : 'admin backup did not complete')
+                        const msg = parts.length
+                            ? parts.join('; ') + '. Keep a holder phone online and updated, then try again.'
+                            : 'No other phone has confirmed the latest backup. Keep a holder phone online and updated, then try again.'
+                        const error = new Error(msg)
+                        error.handoff = handoff
+                        throw error
                     }
                 } catch (err) {
+                    const handoff = err && err.handoff
+                    if (window.auditLogEvent) {
+                        window.auditLogEvent('logout-blocked', Object.assign({
+                            reason: err && err.message ? err.message : String(err)
+                        }, handoff ? {
+                            missing: handoff.missing || 0,
+                            pending: handoff.pending || 0,
+                            failed: handoff.failed || 0
+                        } : {}))
+                    }
                     const message = err && err.message ? err.message : String(err)
                     setAdminHandoffOverlay(true, message, 'Admin backup failed')
                     await new Promise((resolve) => setTimeout(resolve, 2500))
@@ -3387,6 +3492,7 @@
                     notify('Admin backup failed. You are still signed in. ' + message, 'error')
                     return
                 }
+                if (window.auditLogEvent) window.auditLogEvent('logout-handoff-ok', { floID: floGlobals.myFloID || '' })
                 setAdminHandoffOverlay(true, 'Your admin token data is backed up. Signing out…', 'Admin backup complete')
                 const elapsed = Date.now() - handoffShownAt
                 const waitMs = Math.max(1800, 2800 - elapsed)
@@ -3413,6 +3519,7 @@
                 localStorage.removeItem(`${floGlobals.application}#privKey`)
             } catch (ignored) {}
             setAdminHandoffOverlay(false)
+            if (window.auditLogEvent) window.auditLogEvent('logout-complete', { floID: floGlobals.myFloID || '' })
             if (window.PeercloudNative && typeof window.PeercloudNative.reloadApp === 'function') {
                 window.PeercloudNative.reloadApp()
                 return
@@ -5603,12 +5710,16 @@
                 case 'blocked':
                     render.blockedList()
                     break;
+                case 'audit':
+                    if (typeof window.refreshAuditAccess === 'function') window.refreshAuditAccess()
+                    break;
             }
 
             document.querySelectorAll('.sidebar-item').forEach(item => item.classList.remove('active'))
             document.querySelector(`.sidebar-item[href="#/settings/${subPageId}"]`).classList.add('active')
             document.querySelectorAll('.panel').forEach(panel => panel.classList.add('hidden'))
             getRef(subPageId).classList.remove('hidden')
+            if (subPageId === 'audit' && typeof window.refreshAuditAccess === 'function') window.refreshAuditAccess()
         }
 
         function hidePanel() {
@@ -6462,6 +6573,106 @@
     <script src="vendor/nacl-fast.min.js"></script>
     <script src="messenger-adapter.js?v=3" data-port="8787"></script>
     <script src="wallet-ui.js?v=8"></script>
+    <script>
+        (function () {
+            var AUDIT_ADMIN_FLO_ID = 'F9MFridwyg7ZgXAsWDrxEXiepGUhTLJ3oQ'
+
+            function adminSession() {
+                try {
+                    return !!(window.rmp2p && window.rmp2p.floID === AUDIT_ADMIN_FLO_ID)
+                } catch (_) {}
+                return false
+            }
+
+            function setAuditInfo(text) {
+                var el = document.getElementById('audit_info')
+                if (el) el.textContent = text || ''
+            }
+
+            function parseResult(raw) {
+                if (typeof raw === 'string') {
+                    try { return JSON.parse(raw) } catch (_) { return { ok: false, error: raw } }
+                }
+                return raw && typeof raw === 'object' ? raw : { ok: false, error: 'no response' }
+            }
+
+            function refreshAuditPanel() {
+                var link = document.getElementById('audit_link')
+                var panel = document.getElementById('audit')
+                var admin = adminSession()
+                if (link) link.classList.toggle('hidden', !admin)
+                if (panel && !admin) panel.classList.add('hidden')
+                var buttons = ['export_audit_log', 'copy_audit_log', 'clear_audit_log']
+                buttons.forEach(function (id) {
+                    var btn = document.getElementById(id)
+                    if (btn) btn.disabled = !admin
+                })
+                if (!admin) {
+                    setAuditInfo('Admin only')
+                    return
+                }
+                try {
+                    if (window.PeercloudNative && typeof window.PeercloudNative.auditLogInfo === 'function') {
+                        var info = parseResult(window.PeercloudNative.auditLogInfo())
+                        if (info.ok) {
+                            setAuditInfo(info.lines + ' lines, ' + Math.max(1, Math.round((info.bytes || 0) / 1024)) + ' KB')
+                        } else {
+                            setAuditInfo(info.error || 'Log unavailable')
+                        }
+                    }
+                } catch (_) {}
+            }
+
+            window.refreshAuditAccess = refreshAuditPanel
+
+            function bindAuditButtons() {
+                var exportBtn = document.getElementById('export_audit_log')
+                var copyBtn = document.getElementById('copy_audit_log')
+                var clearBtn = document.getElementById('clear_audit_log')
+                if (exportBtn) exportBtn.addEventListener('click', function () {
+                    if (!adminSession()) return setAuditInfo('Admin only')
+                    try {
+                        var res = parseResult(window.PeercloudNative.exportAuditLog())
+                        setAuditInfo(res.ok ? 'Export ready: ' + res.file : (res.error || 'Export failed'))
+                    } catch (e) {
+                        setAuditInfo('Export failed')
+                    }
+                })
+                if (copyBtn) copyBtn.addEventListener('click', function () {
+                    if (!adminSession()) return setAuditInfo('Admin only')
+                    try {
+                        var res = parseResult(window.PeercloudNative.copyAuditLog())
+                        setAuditInfo(res.ok ? 'Log copied to clipboard' : (res.error || 'Copy failed'))
+                    } catch (e) {
+                        setAuditInfo('Copy failed')
+                    }
+                })
+                if (clearBtn) clearBtn.addEventListener('click', function () {
+                    if (!adminSession()) return setAuditInfo('Admin only')
+                    try {
+                        var res = parseResult(window.PeercloudNative.clearAuditLog())
+                        if (res.ok) {
+                            if (window.auditLogEvent) window.auditLogEvent('audit-log-cleared', {})
+                            setAuditInfo('Logs cleared')
+                        } else {
+                            setAuditInfo(res.error || 'Clear failed')
+                        }
+                    } catch (e) {
+                        setAuditInfo('Clear failed')
+                    }
+                })
+                refreshAuditPanel()
+            }
+
+            if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bindAuditButtons)
+            else bindAuditButtons()
+            window.addEventListener('hashchange', function () {
+                if (String(location.hash || '').indexOf('/settings/audit') >= 0) refreshAuditPanel()
+            })
+            setTimeout(refreshAuditPanel, 1500)
+            setTimeout(refreshAuditPanel, 4000)
+        })()
+    </script>
     <script>
         (function () {
             function fillAboutVersion () {

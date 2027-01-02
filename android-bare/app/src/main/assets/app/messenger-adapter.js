@@ -117,6 +117,9 @@
 
   const log = (...a) => console.info('[p2p]', ...a);
   const warn = (...a) => console.warn('[p2p]', ...a);
+  const auditUi = (event, fields) => {
+    try { if (window.auditLogEvent) window.auditLogEvent(event, fields || {}); } catch (_) {}
+  };
 
   // ── vector clocks ───────────────────────────────────────────
   // messenger.js keys and orders records by vector clock. The supernode issued
@@ -953,6 +956,7 @@
     ws.onclose = () => {
       if (state.ws !== ws) return;
       if (state.active) warn('bridge disconnected');
+      auditUi('bridge-disconnected', { floID: state.floID || '' });
       state.active = false;
       state.ws = null;
       for (const waiter of state.walletRequests.values()) {
@@ -1050,6 +1054,7 @@
       case 'ready': {
         state.active = true;
         log('P2P transport active for', floID, 'core', String(msg.coreKey).slice(0, 12) + '…');
+        auditUi('bridge-ready', { floID: floID || '', admin: !!msg.admin });
 
         flushPendingSends();
         flushPendingJoins();
@@ -1091,7 +1096,10 @@
         try {
           const detail = document.getElementById('admin_handoff_detail')
           if (detail && typeof msg.step === 'string') {
-            if (msg.step.startsWith('admin-handoff-wallet ')) detail.textContent = 'Checking token ' + msg.step.slice('admin-handoff-wallet '.length).replace(' ', ' — ')
+            if (msg.step.startsWith('admin-handoff-wallet ')) {
+              detail.textContent = 'Checking token ' + msg.step.slice('admin-handoff-wallet '.length).replace(' ', ' — ')
+              auditUi('admin-handoff-progress', { wallet: msg.step.slice('admin-handoff-wallet '.length) })
+            }
             else if (msg.step.startsWith('admin-handoff-start ')) detail.textContent = 'Preparing ' + msg.step.slice('admin-handoff-start '.length) + ' token(s)…'
           }
         } catch {}
@@ -1119,6 +1127,7 @@
       case 'wallet-join':
       case 'wallet-approve':
       case 'wallet-new-writer':
+      case 'wallet-sign-add-request':
       case 'wallet-add-writer':
       case 'wallet-note-add-role':
       case 'wallet-set-role':
@@ -1135,7 +1144,10 @@
         if (!waiter) return
         clearTimeout(waiter.timer)
         state.walletRequests.delete(msg.requestId)
-        if (msg.op === 'wallet-error') waiter.reject(new Error(msg.error || 'wallet request failed'))
+        if (msg.op === 'wallet-error') {
+          auditUi('wallet-request-failed', { op: waiter.op || msg.op || '', error: String(msg.error || 'wallet request failed').slice(0, 320) })
+          waiter.reject(new Error(msg.error || 'wallet request failed'))
+        }
         else if (waiter.list) {
           waiter.resolve({
             wallets: msg.wallets || [],
@@ -1452,9 +1464,12 @@
     const asset = new TextDecoder().decode(bytes.subarray(37, 37 + assetLen))
 
     let writerKey = forcedWriterKey
+    let writerSecret = ''
     if (!writerKey) {
-      const random = crypto.getRandomValues(new Uint8Array(32))
-      writerKey = Array.from(random).map((b) => b.toString(16).padStart(2, '0')).join('')
+      const generated = await walletRequest('wallet-new-writer')
+      writerKey = generated && generated.writerKey
+      writerSecret = generated && generated.writerSecret || ''
+      if (!writerKey) throw new Error('wallet writer key is not available')
     }
 
     let priv = floDapps && floDapps.user ? floDapps.user.private : null
@@ -1475,7 +1490,8 @@
       code: 'ranchimall-join:1:' + btoa(JSON.stringify(join)),
       key,
       asset,
-      writerKey
+      writerKey,
+      writerSecret
     }
   }
 
@@ -1505,6 +1521,7 @@
         : (['wallet-join','wallet-approve','wallet-issue','wallet-send','wallet-create','wallet-add-writer','wallet-join-for','wallet-state-key','wallet-writer-key','wallet-publish-invite','wallet-fetch-invite','wallet-publish-code','wallet-fetch-code'].includes(op) ? 90000 : 20000)
       const timer = setTimeout(() => {
         state.walletRequests.delete(requestId)
+        auditUi('sync-timeout', { op })
         reject(new Error('wallet request timed out'))
       }, waitMs)
       state.walletRequests.set(requestId, {
@@ -1582,6 +1599,10 @@
       localJoin: (code, writerKey) => localWalletJoin(code, writerKey),
       registerHolder: (data) => walletRequest('wallet-register-holder', data),
       newWriter: () => walletRequest('wallet-new-writer'),
+      signAddRequest: (payload) => {
+        const { op, proof, ...rest } = payload || {}
+        return walletRequest('wallet-sign-add-request', rest)
+      },
       stateByKey: (key, asset, name, writerKey, writerSecret) => walletRequest('wallet-state-key', { key, asset, name, writerKey, writerSecret }),
       joinForWallet: (key, asset) => walletRequest('wallet-join-for', { key, asset }),
       writerCoreKey: (publicKey) => walletRequest('wallet-writer-key', { publicKey }),

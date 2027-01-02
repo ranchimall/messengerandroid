@@ -574,6 +574,7 @@
             res(r)
         }).catch(e => {
             startUpLog(false, e)
+            try { if (window.auditLogFailure) window.auditLogFailure('startup-step-failed', e) } catch (_) {}
             rej(e)
         })
     });
@@ -603,9 +604,13 @@
                 })
                 Promise.all([p1, p2])
                     .then(r => resolve('App Startup finished successful'))
-                    .catch(e => reject('App Startup failed'))
+                    .catch(e => {
+                        try { if (window.auditLogFailure) window.auditLogFailure('startup-failed', e) } catch (_) {}
+                        reject('App Startup failed')
+                    })
             }).catch(error => {
                 startUpLog(false, error);
+                try { if (window.auditLogFailure) window.auditLogFailure('startup-failed', error, { source: 'indexedDB' }) } catch (_) {}
                 reject("App database initiation failed")
             })
         })

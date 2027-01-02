@@ -3,6 +3,9 @@ package com.ranchimall.peercloud
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.os.PowerManager
@@ -14,8 +17,15 @@ import android.os.Bundle
 import android.view.View
 import android.view.WindowInsets
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.core.content.FileProvider
+import org.json.JSONObject
 
 /**
  * Thin WebView shell around the vendored messenger UI.
@@ -52,6 +62,42 @@ class MainActivity : Activity() {
             cacheMode = WebSettings.LOAD_NO_CACHE
         }
         webView.clearCache(true)
+        webView.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView?, url: String?) {
+                AuditLog.append("page-load-finished", JSONObject().put("url", url ?: ""))
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?
+            ) {
+                AuditLog.append(
+                    "page-load-error",
+                    JSONObject()
+                        .put("url", request?.url?.toString() ?: "")
+                        .put("errorCode", error?.errorCode ?: 0)
+                        .put("description", error?.description?.toString() ?: "")
+                )
+            }
+
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                AuditLog.append(
+                    "webview-renderer-gone",
+                    JSONObject().put("didCrash", detail?.didCrash() ?: false)
+                )
+                if (!isFinishing && !isDestroyed) {
+                    runOnUiThread {
+                        try {
+                            recreate()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+                return true
+            }
+        }
+        webView.webChromeClient = WebChromeClient()
         webView.addJavascriptInterface(object {
             @JavascriptInterface
             fun bridgeToken(): String = BridgeAuth.token
@@ -68,6 +114,82 @@ class MainActivity : Activity() {
                     info.versionName ?: ""
                 } catch (_: Throwable) {
                     ""
+                }
+            }
+
+            @JavascriptInterface
+            fun auditEvent(event: String, fieldsJson: String) {
+                try {
+                    val fields = if (fieldsJson.isBlank()) JSONObject() else JSONObject(fieldsJson)
+                    AuditLog.append(event.ifBlank { "js-event" }, fields)
+                } catch (t: Throwable) {
+                    AuditLog.append("log-event-failed", JSONObject().put("error", t.message ?: t.javaClass.simpleName))
+                }
+            }
+
+            @JavascriptInterface
+            fun auditLogInfo(): String {
+                if (!AuditLog.isAdminSession()) return deniedJson("not authorized")
+                return try {
+                    AuditLog.info(this@MainActivity).toString()
+                } catch (t: Throwable) {
+                    JSONObject().put("ok", false).put("error", shortError(t)).toString()
+                }
+            }
+
+            @JavascriptInterface
+            fun exportAuditLog(): String {
+                if (!AuditLog.isAdminSession()) return deniedJson("not authorized")
+                return try {
+                    val file = AuditLog.writeExportFile(this@MainActivity)
+                    AuditLog.append("audit-log-exported", JSONObject().put("file", file.name))
+                    runOnUiThread {
+                        try {
+                            val uri = FileProvider.getUriForFile(
+                                this@MainActivity,
+                                "$packageName.fileprovider",
+                                file
+                            )
+                            val send = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_STREAM, uri)
+                                clipData = ClipData.newUri(contentResolver, "audit log", uri)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            startActivity(Intent.createChooser(send, "Export audit log"))
+                        } catch (t: Throwable) {
+                            AuditLog.append("audit-export-failed", JSONObject().put("error", shortError(t)))
+                        }
+                    }
+                    JSONObject().put("ok", true).put("file", file.name).toString()
+                } catch (t: Throwable) {
+                    AuditLog.append("audit-export-failed", JSONObject().put("error", shortError(t)))
+                    JSONObject().put("ok", false).put("error", shortError(t)).toString()
+                }
+            }
+
+            @JavascriptInterface
+            fun copyAuditLog(): String {
+                if (!AuditLog.isAdminSession()) return deniedJson("not authorized")
+                return try {
+                    val text = AuditLog.copyText(this@MainActivity)
+                    val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    clipboard.setPrimaryClip(ClipData.newPlainText("PeerCloud audit log", text))
+                    AuditLog.append("audit-log-copied", JSONObject().put("chars", text.length))
+                    JSONObject().put("ok", true).put("chars", text.length).toString()
+                } catch (t: Throwable) {
+                    JSONObject().put("ok", false).put("error", shortError(t)).toString()
+                }
+            }
+
+            @JavascriptInterface
+            fun clearAuditLog(): String {
+                if (!AuditLog.isAdminSession()) return deniedJson("not authorized")
+                return try {
+                    AuditLog.clear(this@MainActivity)
+                    JSONObject().put("ok", true).toString()
+                } catch (t: Throwable) {
+                    JSONObject().put("ok", false).put("error", shortError(t)).toString()
                 }
             }
 
@@ -304,10 +426,29 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        AuditLog.append("app-foreground", JSONObject().put("activity", "MainActivity"))
+    }
+
+    override fun onPause() {
+        AuditLog.append("app-background", JSONObject().put("activity", "MainActivity"))
+        super.onPause()
+    }
+
     override fun onDestroy() {
-        webView.destroy()
+        AuditLog.append("activity-destroy", JSONObject().put("activity", "MainActivity"))
+        if (::webView.isInitialized) {
+            webView.destroy()
+        }
         super.onDestroy()
     }
+
+    private fun deniedJson(error: String): String =
+        JSONObject().put("ok", false).put("error", error).toString()
+
+    private fun shortError(t: Throwable): String =
+        "${t.javaClass.simpleName}: ${t.message ?: ""}".take(320)
 
     companion object {
         private const val REQUEST_BATTERY_OPT = 1001

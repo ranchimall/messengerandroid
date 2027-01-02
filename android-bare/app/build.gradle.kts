@@ -27,8 +27,8 @@ android {
         // Bare Kit 3 requires Android 10 / API 29.
         minSdk = 29
         targetSdk = 35
-        versionCode = 273
-        versionName = "0.9.39-wallet"
+        versionCode = 278
+        versionName = "0.9.44"
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -69,6 +69,7 @@ kotlin {
 }
 
 dependencies {
+    implementation("androidx.core:core-ktx:1.13.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     implementation("com.github.holepunchto.bare-kit-kotlin:bare-kit-kotlin:v0.2.7")
     implementation("org.java-websocket:Java-WebSocket:1.6.0")

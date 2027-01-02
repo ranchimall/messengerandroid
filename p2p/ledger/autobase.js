@@ -190,7 +190,7 @@ function createDatabaseBase (store, app, bootstrapKey = null, options = {}) {
 
     for (const node of nodes) {
       try {
-        if (node.value && node.value.addWriter) {
+        if (options.allowUnsignedAddWriter === true && node.value && node.value.addWriter) {
           let key = node.value.addWriter
           if (typeof key === 'string') key = Buffer.from(key, 'hex')
           else if (key && typeof key === 'object' && key.type === 'Buffer' && Array.isArray(key.data)) {
@@ -236,7 +236,11 @@ function createDatabaseBase (store, app, bootstrapKey = null, options = {}) {
 }
 
 function createLedger (store, bootstrapKey = null, options = {}) {
-  return createDatabaseBase(store, ledger, bootstrapKey, { ...options, quorumOne: options.quorumOne !== false })
+  return createDatabaseBase(store, ledger, bootstrapKey, {
+    ...options,
+    allowUnsignedAddWriter: false,
+    quorumOne: options.quorumOne !== false
+  })
 }
 
 function createContacts (store, bootstrapKey = null, options = {}) {

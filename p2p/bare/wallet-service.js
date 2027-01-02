@@ -13,10 +13,12 @@ const Corestore = require('corestore')
 const Hypercore = require('hypercore')
 const hcrypto = require('hypercore-crypto')
 const DHT = require('hyperdht')
-const pako = require('pako')
+const Protomux = require('protomux')
+const c = require('compact-encoding')
 
 const { loadFloCrypto } = require('./flo-lib-bare')
 const codec = require('../ledger/codec')
+const { audit, shortId, shortError } = require('./audit')
 
 codec.configure({ crypto, flo: loadFloCrypto() })
 const floCrypto = loadFloCrypto()
@@ -29,6 +31,8 @@ const ADMIN_FLO_ID = 'F9MFridwyg7ZgXAsWDrxEXiepGUhTLJ3oQ'
 const INVITE_PREFIX = 'ranchimall-wallet:1:'
 const INVITE_V2 = 'ranchimall-wallet:2:'
 const JOIN_PREFIX = 'ranchimall-join:1:'
+const WALLET_JOIN_PROTOCOL = 'ranchimall-wallet-join-v1'
+const DIRECTORY_POINTER_PROTOCOL = 'ranchimall-directory-pointer-v1'
 
 const BACKUP_FORMAT_V2 = 'pruned-corestore-v1'
 const AUTO_TRIM_STUCK_WRITER = false
@@ -144,7 +148,7 @@ async function buildPrunedWalletBackup ({ wallet, root, meta, identity, localVer
     }
     for (const prefix of ['writers/', 'bindings/']) {
       try {
-        for await (const entry of wallet.base.view.createReadStream({ gte: prefix, lt: prefix + '0' })) {
+        for await (const entry of wallet.base.view.createReadStream({ gte: prefix, lt: prefix.slice(0, -1) + '0' })) {
           const key = String(entry.key || '').split('/')[1]
           if (/^[0-9a-f]{64}$/i.test(key)) seenWriterKeys.add(key.toLowerCase())
         }
@@ -243,85 +247,126 @@ async function restorePrunedWalletBackup ({ entry, root, walletDir, key, identit
     secretKey: b4a.from(local.ls, 'hex')
   }
   const manifest = decodeManifest(local.m)
-  try { fs.rmSync(walletDir, { recursive: true, force: true }) } catch {}
-  fs.mkdirSync(walletDir, { recursive: true })
-  const wallet = await Wallet.open({
-    dir: walletDir,
-    key: b4a.from(key, 'hex'),
-    identity,
-    name,
-    keyPair: kp,
-    setup: async ({ store, base }) => {
-      const core = store.get({
-        keyPair: kp,
-        ...(manifest ? { manifest } : {}),
-        valueEncoding: 'binary'
-      })
-      await core.ready()
-      if (core.length === 0 && local.b.length) {
-        await core.append(local.b.map((b) => b4a.from(b, 'base64')))
-      }
-      await core.close()
-      if (attachStore) attachStore(store, base)
-    },
-    onProgress: onProgress || null
-  })
-  if (Array.isArray(entry.otherFiles) && entry.otherFiles.length) {
-    const tmpDir = path.join(root, '.restore-tmp-' + Date.now() + '-' + b4a.toString(crypto.randomBytes(3), 'hex'))
-    let otherStore = null
-    let rs1 = null
-    let rs2 = null
-    try {
-      const written = writeWalletBackupFiles(tmpDir, entry.otherFiles)
-      if (!written) throw new Error('failed to unpack writer store')
-      otherStore = new Corestore(tmpDir)
-      await otherStore.ready()
-      rs1 = otherStore.replicate(true)
-      rs2 = wallet.store.replicate(false)
-      rs1.pipe(rs2).pipe(rs1)
-      const expected = Array.isArray(entry.otherWriters) ? entry.otherWriters : []
-      if (expected.length) {
-        const downloads = expected.map(async (ow) => {
-          const c = wallet.store.get({ key: b4a.from(ow.key, 'hex'), valueEncoding: 'binary' })
-          try {
-            await c.ready()
-            if (ow.length > 0) {
-              await Promise.race([
-                c.download({ start: 0, end: ow.length }).done(),
-                new Promise((resolve) => setTimeout(resolve, 15000))
-              ])
-            }
-          } finally {
-            await c.close().catch(() => {})
-          }
+  const stagingDir = walletDir + '.restore-stage-' + Date.now() + '-' + b4a.toString(crypto.randomBytes(3), 'hex')
+  let wallet = null
+  let originalMoved = false
+  const oldDir = walletDir + '.restore-old-' + Date.now() + '-' + b4a.toString(crypto.randomBytes(3), 'hex')
+  try {
+    fs.mkdirSync(path.dirname(stagingDir), { recursive: true })
+    fs.mkdirSync(stagingDir, { recursive: true })
+    wallet = await Wallet.open({
+      dir: stagingDir,
+      key: b4a.from(key, 'hex'),
+      identity,
+      name,
+      keyPair: kp,
+      setup: async ({ store, base }) => {
+        const core = store.get({
+          keyPair: kp,
+          ...(manifest ? { manifest } : {}),
+          valueEncoding: 'binary'
         })
-        await Promise.all(downloads)
-      } else {
-        await new Promise((resolve) => setTimeout(resolve, 500))
+        await core.ready()
+        if (core.length === 0 && local.b.length) {
+          await core.append(local.b.map((b) => b4a.from(b, 'base64')))
+        }
+        await core.close()
+        if (attachStore) attachStore(store, base)
+      },
+      onProgress: onProgress || null
+    })
+    if (Array.isArray(entry.otherFiles) && entry.otherFiles.length) {
+      const tmpDir = path.join(root, '.restore-tmp-' + Date.now() + '-' + b4a.toString(crypto.randomBytes(3), 'hex'))
+      let otherStore = null
+      let rs1 = null
+      let rs2 = null
+      try {
+        const written = writeWalletBackupFiles(tmpDir, entry.otherFiles)
+        if (!written) throw new Error('failed to unpack writer store')
+        otherStore = new Corestore(tmpDir)
+        await otherStore.ready()
+        rs1 = otherStore.replicate(true)
+        rs2 = wallet.store.replicate(false)
+        rs1.pipe(rs2).pipe(rs1)
+        const expected = Array.isArray(entry.otherWriters) ? entry.otherWriters : []
+        if (expected.length) {
+          const downloads = expected.map(async (ow) => {
+            const c = wallet.store.get({ key: b4a.from(ow.key, 'hex'), valueEncoding: 'binary' })
+            try {
+              await c.ready()
+              if (ow.length > 0) {
+                await Promise.race([
+                  c.download({ start: 0, end: ow.length }).done(),
+                  new Promise((resolve) => setTimeout(resolve, 15000))
+                ])
+              }
+            } finally {
+              await c.close().catch(() => {})
+            }
+          })
+          await Promise.all(downloads)
+        } else {
+          await new Promise((resolve) => setTimeout(resolve, 500))
+        }
+      } finally {
+        try { if (rs1) rs1.destroy() } catch {}
+        try { if (rs2) rs2.destroy() } catch {}
+        try { if (otherStore) await otherStore.close() } catch {}
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }) } catch {}
       }
-    } finally {
-      try { if (rs1) rs1.destroy() } catch {}
-      try { if (rs2) rs2.destroy() } catch {}
-      try { if (otherStore) await otherStore.close() } catch {}
-      try { fs.rmSync(tmpDir, { recursive: true, force: true }) } catch {}
     }
+    await Promise.race([
+      wallet.update().catch(() => {}),
+      new Promise((resolve) => setTimeout(resolve, 4000))
+    ])
+    if (local.lk && wallet.base.local && wallet.base.local.key.toString('hex') !== local.lk) {
+      throw new Error('restored local writer key mismatch')
+    }
+    await wallet.close()
+    wallet = null
+
+    if (fs.existsSync(walletDir)) {
+      fs.renameSync(walletDir, oldDir)
+      originalMoved = true
+    }
+    fs.renameSync(stagingDir, walletDir)
+    wallet = await Wallet.open({
+      dir: walletDir,
+      key: b4a.from(key, 'hex'),
+      identity,
+      name,
+      keyPair: kp,
+      setup: async ({ store, base }) => {
+        if (attachStore) attachStore(store, base)
+      },
+      onProgress: onProgress || null
+    })
+    if (local.lk && wallet.base.local && wallet.base.local.key.toString('hex') !== local.lk) {
+      throw new Error('restored local writer key mismatch')
+    }
+    if (originalMoved) {
+      try { fs.rmSync(oldDir, { recursive: true, force: true }) } catch {}
+      originalMoved = false
+    }
+    return wallet
+  } catch (err) {
+    try { if (wallet) await wallet.close() } catch {}
+    if (originalMoved) {
+      try {
+        if (fs.existsSync(walletDir)) fs.rmSync(walletDir, { recursive: true, force: true })
+        if (fs.existsSync(oldDir)) fs.renameSync(oldDir, walletDir)
+        originalMoved = false
+      } catch {}
+    }
+    try { fs.rmSync(stagingDir, { recursive: true, force: true }) } catch {}
+    throw err
   }
-  await Promise.race([
-    wallet.update().catch(() => {}),
-    new Promise((resolve) => setTimeout(resolve, 4000))
-  ])
-  if (local.lk && wallet.base.local && wallet.base.local.key.toString('hex') !== local.lk) {
-    await wallet.close().catch(() => {})
-    throw new Error('restored local writer key mismatch')
-  }
-  return wallet
 }
 
-// Fixed public directory core: only the admin app opens it with the secret
-// key, everyone else opens it read-only. It lets any client discover all
-// wallets without a per-user invite.
+// Fixed legacy public directory core. New clients never write it: the admin
+// derives a private directory writer key at runtime and publishes a signed new
+// directory plus a signed pointer over this legacy swarm.
 const DIRECTORY_PUBLIC_KEY = b4a.from('2a8c309d8ee458e6beff72740235f503cc91a7736615f4d3c13b42a081e2fe26', 'hex')
-const DIRECTORY_SECRET_KEY = b4a.from('18dad33f075b19f54f95bc01fa495d95bf654d25b2611c10c83c0fbcd4b954282a8c309d8ee458e6beff72740235f503cc91a7736615f4d3c13b42a081e2fe26', 'hex')
 
 function safe (value) {
   return String(value).replace(/[^A-Za-z0-9._-]/g, '_')
@@ -410,7 +455,7 @@ function normalizeDirectoryEntry (entry) {
   if (!entry || typeof entry !== 'object') return null
   const key = typeof entry.key === 'string' ? entry.key.toLowerCase() : ''
   if (!/^[0-9a-f]{64}$/.test(key)) return null
-  return {
+  const clean = {
     t: 'wallet',
     id: String(entry.id || key).slice(0, 128),
     key,
@@ -423,6 +468,10 @@ function normalizeDirectoryEntry (entry) {
     })(),
     issuer: String(entry.issuer || '').slice(0, 80)
   }
+  if (Number.isFinite(entry.at)) clean.at = Number(entry.at)
+  if (typeof entry.pubKey === 'string') clean.pubKey = entry.pubKey
+  if (typeof entry.rsig === 'string') clean.rsig = entry.rsig
+  return clean
 }
 
 function encode (prefix, value) {
@@ -459,6 +508,10 @@ function readJson (file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')) } catch { return fallback }
 }
 
+function normalizeWalletKey (value) {
+  return typeof value === 'string' ? value.trim().toLowerCase() : ''
+}
+
 function migrateLegacyWalletStore (root, identity, isAdmin, metaFile, pendingFile) {
   const legacyMetaFile = path.join(root, 'wallets.json')
   const legacyPendingFile = path.join(root, 'pending.json')
@@ -484,19 +537,25 @@ function migrateLegacyWalletStore (root, identity, isAdmin, metaFile, pendingFil
 }
 
 class WalletService {
-  constructor ({ root, identity, dht = null, onProgress = null }) {
+  constructor ({ root, identity, dht = null, onProgress = null, sendControl = null, onlinePeerIds = null }) {
     this.root = root
     this.identity = identity
     this.isAdmin = identity.floID === ADMIN_FLO_ID
+    this.sendControl = typeof sendControl === 'function' ? sendControl : null
+    this.onlinePeerIds = typeof onlinePeerIds === 'function' ? onlinePeerIds : null
+    this.backupWaiters = new Map()
     this.metas = []
     this.opened = new Map()
     this.opening = new Map()
+    this.stateByKeyRunning = new Map()
+    this.pendingSyncing = null
+    this.joinChannels = new Map()
+    this.joinApprovals = new Set()
     this.restoring = new Map()
     this.swarms = new Map()
     this.discoveries = new Map()
     this.lastRefresh = new Map()
     this.syncVersions = new Map()
-    this._lastDhtSeq = new Map()
     this.inflightOps = new Map()
     this.stallSince = new Map()
     this.lastVersionAt = new Map()
@@ -506,7 +565,16 @@ class WalletService {
     this.directoryStore = null
     this.directorySwarm = null
     this.directoryDiscovery = null
-    this.lastDirectoryRefresh = 0
+    this.directoryV2 = false
+    this.directoryPointer = null
+    this.directoryPointerWaiters = []
+    this.directoryPointerChannels = new Set()
+    this.directorySwitching = null
+    this.legacyDirectoryCore = null
+    this.legacyDirectoryStore = null
+    this.legacyDirectorySwarm = null
+    this.legacyDirectoryDiscovery = null
+    this.legacyDirectoryReady = null
     this.directoryReady = null
     this.directoryPublishing = null
     this.indexPublishing = null
@@ -549,9 +617,15 @@ class WalletService {
     this.pendingFile = path.join(root, 'pending-' + this.identity.floID + '.json')
     this.ignoredFile = path.join(root, 'ignored-' + this.identity.floID + '.json')
     this.directoryCacheFile = path.join(root, 'directory-cache.json')
+    this.directoryPointerFile = path.join(root, 'directory-pointer.json')
     fs.mkdirSync(root, { recursive: true })
     try {
+      const pointer = JSON.parse(fs.readFileSync(this.directoryPointerFile, 'utf8'))
+      if (this._verifyDirectoryPointer(pointer)) this.directoryPointer = pointer
+    } catch {}
+    try {
       for (const entry of JSON.parse(fs.readFileSync(this.directoryCacheFile, 'utf8'))) {
+        if (!this._verifyDirectoryRecord(entry)) continue
         const clean = normalizeDirectoryEntry(entry)
         if (clean) this.directoryCache.set(clean.key, clean)
       }
@@ -561,29 +635,93 @@ class WalletService {
     try { this.pending = JSON.parse(fs.readFileSync(this.pendingFile, 'utf8')) } catch { this.pending = [] }
   }
 
+  _signDirectoryRecord (record) {
+    const body = { ...record, pubKey: this.identity.pubKey }
+    delete body.rsig
+    const rsig = floCrypto.signData(codec.canonical(body), this.identity.privKey)
+    return { ...body, rsig }
+  }
+
+  _verifyDirectoryRecord (record) {
+    if (!record || typeof record !== 'object' || Array.isArray(record)) return false
+    if (typeof record.pubKey !== 'string' || typeof record.rsig !== 'string') return false
+    let floID = null
+    try { floID = codec.floIDFor(record.pubKey) } catch {}
+    if (floID !== ADMIN_FLO_ID) return false
+    const body = { ...record }
+    delete body.rsig
+    try {
+      return !!floCrypto.verifySign(codec.canonical(body), record.rsig, record.pubKey)
+    } catch {
+      return false
+    }
+  }
+
+  _directoryKeyInfo () {
+    if (!this.identity || typeof this.identity.privKey !== 'string' || !this.identity.privKey) {
+      throw new Error('admin private key is required for directory writes')
+    }
+    const seed = b4a.from(crypto.createHash('sha256')
+      .update('ranchimall-directory-writer-v2:' + this.identity.privKey)
+      .digest())
+    const keyPair = hcrypto.keyPair(seed)
+    const manifest = { version: 1, signers: [{ publicKey: keyPair.publicKey }] }
+    const key = Hypercore.key(manifest)
+    return { keyPair, manifest, key }
+  }
+
+  _signDirectoryPointer (keyInfo) {
+    return this._signDirectoryRecord({
+      t: 'directory-pointer',
+      v: 1,
+      key: keyInfo.key.toString('hex'),
+      signer: keyInfo.keyPair.publicKey.toString('hex'),
+      at: Date.now()
+    })
+  }
+
+  _verifyDirectoryPointer (pointer) {
+    if (!pointer || pointer.t !== 'directory-pointer' || pointer.v !== 1) return false
+    if (typeof pointer.key !== 'string' || !/^[0-9a-f]{64}$/.test(pointer.key)) return false
+    if (typeof pointer.signer !== 'string' || !/^[0-9a-f]{64}$/.test(pointer.signer)) return false
+    if (!this._verifyDirectoryRecord(pointer)) return false
+    try {
+      const manifest = { version: 1, signers: [{ publicKey: b4a.from(pointer.signer, 'hex') }] }
+      return Hypercore.key(manifest).toString('hex') === pointer.key
+    } catch {
+      return false
+    }
+  }
+
   async ready () {
     if (this.readyPromise) return this.readyPromise
     this.readyPromise = (async () => {
       this.readyStep = 'read'
+      audit('wallet-init-start', { floID: shortId(this.identity && this.identity.floID) })
       try {
         this.metas = JSON.parse(fs.readFileSync(this.metaFile, 'utf8'))
       } catch {
         this.metas = []
       }
-      const seen = new Set()
-      const unique = this.metas.filter((m) => {
-        if (!m || seen.has(m.id)) return false
-        seen.add(m.id)
-        return true
-      })
-      if (unique.length !== this.metas.length) {
-        this.metas = unique
-        this.save()
+      const before = JSON.stringify(this.metas)
+      this.metas = this._dedupeMetas()
+      if (JSON.stringify(this.metas) !== before) this.save()
+      audit('wallet-init-ok', { wallets: this.metas.length, admin: this.isAdmin })
+      try {
+        this.rememberOwnDirectoryEntries()
+      } catch (err) {
+        console.log('[wallet] directory-remember-error ' + (err && err.stack ? err.stack : err))
       }
-      this.rememberOwnDirectoryEntries()
 
       try {
+        audit('directory-init-start', { admin: this.isAdmin })
         await this.initDirectory()
+        console.log('[wallet] directory-ready admin=' + this.isAdmin + ' v2=' + this.directoryV2 + ' key=' + (this.directoryCore && this.directoryCore.key ? this.directoryCore.key.toString('hex').slice(0, 8) : '-'))
+        audit('directory-ready', {
+          admin: this.isAdmin,
+          v2: this.directoryV2,
+          key: shortId(this.directoryCore && this.directoryCore.key ? this.directoryCore.key.toString('hex') : '')
+        })
         if (this.isAdmin) {
           // Pull a profile first so a fresh admin device gets the old wallet
           // list before it publishes its own directory state.
@@ -592,20 +730,82 @@ class WalletService {
               this.syncAdminProfile({ force: true }),
               new Promise((resolve) => setTimeout(resolve, 5000))
             ])
-          } catch {}
+          } catch (err) {
+            console.log('[wallet] directory-profile-pull-error ' + (err && err.message ? err.message : err))
+            audit('admin-data-fetched', { failed: true, error: shortError(err) })
+          }
           if (this.metas.length) {
-            await this.publishDirectory()
-            this.publishBalanceIndex().catch(() => {})
+            try {
+              await this.publishDirectory()
+              console.log('[wallet] directory-published metas=' + this.metas.length)
+              audit('directory-published', { metas: this.metas.length })
+            } catch (err) {
+              console.log('[wallet] directory-publish-error ' + (err && err.stack ? err.stack : err))
+              audit('directory-publish-failed', { error: shortError(err) })
+            }
+            this.publishBalanceIndex().then(() => {
+              console.log('[wallet] directory-index-published')
+              audit('directory-index-published', { metas: this.metas.length })
+            }).catch((err) => {
+              console.log('[wallet] directory-index-error ' + (err && err.message ? err.message : err))
+              audit('directory-index-failed', { error: shortError(err) })
+            })
+            this.publishAdminProfile().then(() => {
+              console.log('[wallet] directory-profile-published')
+              audit('directory-profile-published', { metas: this.metas.length })
+            }).catch((err) => {
+              console.log('[wallet] directory-profile-error ' + (err && err.message ? err.message : err))
+              audit('directory-profile-failed', { error: shortError(err) })
+            })
             this.promoteIndexers().catch(() => {})
+          } else {
+            console.log('[wallet] directory-publish-skipped no-metas')
           }
         }
-      } catch {}
+      } catch (err) {
+        console.log('[wallet] directory-init-error ' + (err && err.stack ? err.stack : err))
+        audit('directory-init-failed', { error: shortError(err) })
+      }
       return this
     })()
     return this.readyPromise
   }
 
+  _dedupeMetas () {
+    const merged = new Map()
+    const order = []
+    const score = (m) => (m.writerSecret ? 8 : 0) + (m.writerKey ? 4 : 0) + (m.dir ? 2 : 0) +
+      (m.approved ? 2 : 0) + (m.account ? 1 : 0) + (m.assetId ? 1 : 0)
+    for (const raw of Array.isArray(this.metas) ? this.metas : []) {
+      if (!raw || typeof raw !== 'object') continue
+      const key = normalizeWalletKey(raw.key || raw.id)
+      if (!key) continue
+      const current = merged.get(key)
+      if (!current) {
+        raw.key = key
+        raw.id = key
+        merged.set(key, raw)
+        if (!order.includes(key)) order.push(key)
+        continue
+      }
+      const rawScore = score(raw)
+      const currentScore = score(current)
+      const primary = rawScore > currentScore ? raw : current
+      const secondary = primary === raw ? current : raw
+      for (const field of ['dir', 'name', 'assetId', 'cap', 'decimals', 'role', 'account', 'writerKey', 'writerSecret', 'approved', 'needsBackup', 'snapshot', 'imported', 'backupVerifiedAt', 'backupVerifiedBy', 'backedUpViewVersion', 'backedUpSystemHash']) {
+        if ((primary[field] === undefined || primary[field] === null || primary[field] === '') && secondary[field] !== undefined) {
+          primary[field] = secondary[field]
+        }
+      }
+      primary.key = key
+      primary.id = key
+      merged.set(key, primary)
+    }
+    return order.map((key) => merged.get(key))
+  }
+
   save () {
+    this.metas = this._dedupeMetas()
     fs.writeFileSync(this.metaFile, JSON.stringify(this.metas, null, 2))
   }
 
@@ -623,15 +823,54 @@ class WalletService {
     this.saveIgnored()
   }
 
+  signAddRequest (payload) {
+    const body = {
+      v: 1,
+      app: 'wallet-add-request',
+      type: 'ADD_REQUEST',
+      walletKey: normalizeWalletKey(payload && payload.walletKey),
+      assetId: String(payload && payload.assetId || ''),
+      name: String(payload && payload.name || 'Wallet'),
+      decimals: Number.isInteger(payload && payload.decimals) ? payload.decimals : 0,
+      role: payload && payload.role === 'allocator' ? 'allocator' : 'holder',
+      to: String(payload && payload.to || ''),
+      account: this.identity.floID,
+      pubKey: this.identity.pubKey,
+      signer: this.identity.floID,
+      ts: Date.now()
+    }
+    return { ...body, sig: codec.signOperation(body, this.identity.privKey).sig }
+  }
+
+  _verifyAddRequest (from, payload) {
+    const proof = payload && payload.proof
+    if (!proof || typeof proof !== 'object') return null
+    if (proof.app !== 'wallet-add-request' || proof.type !== 'ADD_REQUEST') return null
+    if (typeof proof.pubKey !== 'string' || codec.floIDFor(proof.pubKey) !== from) return null
+    if (proof.account !== from || proof.signer !== from) return null
+    if (!codec.verifyOperation(proof, proof.pubKey)) return null
+    if (proof.to !== this.identity.floID) return null
+    return {
+      key: normalizeWalletKey(proof.walletKey),
+      role: proof.role === 'allocator' ? 'allocator' : 'holder',
+      assetId: String(proof.assetId || ''),
+      name: String(proof.name || 'Wallet'),
+      decimals: Number.isInteger(proof.decimals) ? proof.decimals : 0
+    }
+  }
+
   async bareAddRequest (from, payload) {
-    const key = String(payload.walletKey || '')
-    if (!/^[0-9a-f]{64}$/i.test(key)) return null
+    const verified = this._verifyAddRequest(from, payload)
+    if (!verified) return null
+    const key = verified.key
+    if (!/^[0-9a-f]{64}$/.test(key)) return null
     if (this.ignored && this.ignored.has(key)) return null
-    const meta = this.metas.find((m) => m.key === key)
+    const meta = this.metas.find((m) => normalizeWalletKey(m.key || m.id) === key)
     if (meta && meta.approved) return null
-    const requestedRole = payload.role === 'allocator' ? 'allocator' : 'holder'
-    let pending = (this.pending || []).find((p) => p.id === key)
-    const incomingDecimals = Number(payload.decimals)
+    const requestedRole = verified.role
+    if (requestedRole === 'allocator' && from !== ADMIN_FLO_ID) return null
+    let pending = (this.pending || []).find((p) => normalizeWalletKey(p.id || p.key) === key)
+    const incomingDecimals = Number(verified.decimals)
     const pendingDecimals = Number.isInteger(incomingDecimals) && incomingDecimals >= 0 && incomingDecimals <= 18
       ? incomingDecimals
       : (pending && Number.isInteger(pending.decimals) ? pending.decimals : (meta && Number.isInteger(meta.decimals) ? meta.decimals : 0))
@@ -641,8 +880,8 @@ class WalletService {
           pending = { id: key }
           this.pending.push(pending)
         }
-        pending.name = meta.name || payload.name || 'Wallet'
-        pending.assetId = meta.assetId || payload.assetId || ''
+        pending.name = meta.name || verified.name || 'Wallet'
+        pending.assetId = meta.assetId || verified.assetId || ''
         pending.decimals = pendingDecimals
         pending.role = requestedRole
         pending.writerKey = meta.writerKey
@@ -658,8 +897,8 @@ class WalletService {
       }).toString('hex')
       pending = {
         id: key,
-        name: payload.name || 'Wallet',
-        assetId: payload.assetId || '',
+        name: verified.name || 'Wallet',
+        assetId: verified.assetId || '',
         decimals: pendingDecimals,
         role: requestedRole,
         writerKey,
@@ -669,7 +908,14 @@ class WalletService {
       this.pending.push(pending)
       this.savePending()
     }
-    if (pending.role !== requestedRole) pending.role = requestedRole
+    if (pending.role !== requestedRole) {
+      pending.role = requestedRole
+      this.savePending()
+    }
+    if (pending.decimals !== pendingDecimals && Number.isInteger(pendingDecimals)) {
+      pending.decimals = pendingDecimals
+      this.savePending()
+    }
     const account = this.identity.floID
     const pubKey = this.identity.pubKey
     const bindingSig = codec.signBinding(key, account, pubKey, pending.writerKey, this.identity.privKey)
@@ -681,6 +927,7 @@ class WalletService {
       s: bindingSig,
       n: pending.assetId
     })
+    this._broadcastWalletJoinRequest(key)
     return { op: 'join-response', request }
   }
 
@@ -724,13 +971,13 @@ class WalletService {
   }
 
   async bareApproved (from, payload) {
-    const key = String(payload.walletKey || '')
-    const pending = (this.pending || []).find((p) => p.id === key)
+    const key = normalizeWalletKey(payload.walletKey)
+    const pending = (this.pending || []).find((p) => normalizeWalletKey(p.id || p.key) === key)
     if (!pending) return false
     const st = await this.stateByKey(pending.id, pending.assetId, pending.name, pending.writerKey, pending.writerSecret)
     if (!st || !(st.members || []).some((m) => m.account === this.identity.floID)) return false
     await this.closePublicWallet(key)
-    this.pending = (this.pending || []).filter((p) => p.id !== key)
+    this.pending = (this.pending || []).filter((p) => normalizeWalletKey(p.id || p.key) !== key)
     this.savePending()
     return true
   }
@@ -750,6 +997,7 @@ class WalletService {
       conn.on('error', (err) => console.log(`[wallet] peer-error ${id.slice(0, 8)} peer=${peer} ${err && err.message ? err.message : err}`))
       conn.on('close', () => console.log(`[wallet] disconnect ${id.slice(0, 8)} peer=${peer}`))
       store.replicate(conn)
+      this._attachWalletJoinChannel(id, conn)
     })
     const discovery = swarm.join(topic, { server: true, client: true })
     discovery.flushed().catch(() => {})
@@ -757,33 +1005,386 @@ class WalletService {
     this.discoveries.set(id, discovery)
   }
 
+  _attachWalletJoinChannel (walletKey, conn) {
+    if (!walletKey || !conn) return
+    try {
+      const mux = Protomux.from(conn)
+      const channel = mux.createChannel({ protocol: WALLET_JOIN_PROTOCOL })
+      if (!channel) return
+      let message = null
+      const entry = {
+        channel,
+        send: (raw) => {
+          try {
+            if (message) {
+              message.send(raw)
+              return true
+            }
+          } catch {}
+          return false
+        }
+      }
+      message = channel.addMessage({
+        encoding: c.string,
+        onmessage: (raw) => { this._handleWalletJoinMessage(walletKey, raw, entry).catch(() => {}) }
+      })
+      let set = this.joinChannels.get(walletKey)
+      if (!set) {
+        set = new Set()
+        this.joinChannels.set(walletKey, set)
+      }
+      set.add(entry)
+      const cleanup = () => {
+        const current = this.joinChannels.get(walletKey)
+        if (!current) return
+        current.delete(entry)
+        if (!current.size) this.joinChannels.delete(walletKey)
+      }
+      channel.onopen = () => { this._sendPendingWalletJoin(walletKey, entry) }
+      channel.onclose = cleanup
+      if (typeof conn.on === 'function') conn.on('close', cleanup)
+      channel.open()
+    } catch {}
+  }
+
+  _pendingWalletJoin (walletKey) {
+    const key = normalizeWalletKey(walletKey)
+    const meta = this.metas.find((m) => normalizeWalletKey(m.key || m.id) === key)
+    if (meta && meta.approved) return null
+    const pending = (this.pending || []).find((p) => normalizeWalletKey(p.id || p.key) === key)
+    const info = pending || meta
+    if (!info || !info.writerKey) return null
+    return { writerKey: info.writerKey }
+  }
+
+  _sendPendingWalletJoin (walletKey, entry) {
+    try {
+      const info = this._pendingWalletJoin(walletKey)
+      if (!info) return
+      const request = this.joinRequestFrom({ key: normalizeWalletKey(walletKey) }, info.writerKey)
+      entry.send(JSON.stringify({ t: 'join-request', request }))
+    } catch {}
+  }
+
+  _broadcastWalletJoinRequest (walletKey) {
+    const key = normalizeWalletKey(walletKey)
+    const set = this.joinChannels.get(key)
+    if (!set) return
+    for (const entry of set) this._sendPendingWalletJoin(key, entry)
+  }
+
+  async _handleWalletJoinMessage (walletKey, raw, entry = null) {
+    let msg = null
+    try { msg = JSON.parse(raw) } catch {}
+    if (!msg || typeof msg.t !== 'string') return
+    if (msg.t === 'join-request' && typeof msg.request === 'string') {
+      await this._handleSwarmJoinRequest(walletKey, msg.request)
+      return
+    }
+    if (msg.t === 'backup-check') {
+      await this._handleSwarmBackupCheck(walletKey, msg.request, entry)
+      return
+    }
+    if (msg.t === 'backup-receipt') {
+      this._handleSwarmBackupReceipt(walletKey, msg.receipt)
+    }
+  }
+
+  async _handleSwarmBackupCheck (walletKey, request, entry) {
+    if (!entry || !request || typeof request !== 'object') return
+    const reject = (reason) => audit('admin-backup-check-rejected', { reason, wallet: shortId(walletKey), source: 'swarm' })
+    if (request.app !== 'wallet-backup-check' || request.type !== 'BACKUP_CHECK') return reject('bad-request-type')
+    if (request.admin !== ADMIN_FLO_ID || request.signer !== ADMIN_FLO_ID) return reject('not-admin')
+    if (normalizeWalletKey(request.walletKey) !== normalizeWalletKey(walletKey)) return reject('wallet-mismatch')
+    if (typeof request.pubKey !== 'string' || codec.floIDFor(request.pubKey) !== ADMIN_FLO_ID) return reject('bad-admin-key')
+    if (!codec.verifyOperation(request, request.pubKey)) return reject('bad-signature')
+    const receipt = await this.handleBackupCheck(ADMIN_FLO_ID, {
+      walletKey,
+      requestId: request.requestId,
+      expected: request.expected,
+      at: request.at
+    })
+    if (!receipt) return reject('no-wallet-or-member')
+    const body = {
+      v: 1,
+      app: 'wallet-backup-receipt',
+      type: 'BACKUP_RECEIPT',
+      account: receipt.account,
+      walletKey: receipt.walletKey,
+      requestId: receipt.requestId,
+      summary: receipt.summary,
+      at: receipt.at,
+      pubKey: this.identity.pubKey,
+      signer: this.identity.floID
+    }
+    const signed = codec.signOperation(body, this.identity.privKey)
+    entry.send(JSON.stringify({ t: 'backup-receipt', receipt: signed }))
+  }
+
+  _handleSwarmBackupReceipt (walletKey, receipt) {
+    if (!receipt || typeof receipt !== 'object') return
+    const reject = (reason) => audit('admin-backup-mismatch', { reason, wallet: shortId(walletKey), source: 'swarm' })
+    if (receipt.app !== 'wallet-backup-receipt' || receipt.type !== 'BACKUP_RECEIPT') return reject('bad-receipt-type')
+    if (typeof receipt.pubKey !== 'string' || typeof receipt.account !== 'string') return reject('bad-receipt-fields')
+    if (codec.floIDFor(receipt.pubKey) !== receipt.account) return reject('bad-account-key')
+    if (receipt.signer !== receipt.account) return reject('bad-signer')
+    if (!codec.verifyOperation(receipt, receipt.pubKey)) return reject('bad-signature')
+    if (normalizeWalletKey(receipt.walletKey) !== normalizeWalletKey(walletKey)) return reject('wallet-mismatch')
+    this.handleBackupReceipt(receipt.account, {
+      requestId: receipt.requestId,
+      walletKey: receipt.walletKey,
+      account: receipt.account,
+      summary: receipt.summary
+    })
+  }
+
+  async _handleSwarmJoinRequest (walletKey, request) {
+    const key = normalizeWalletKey(walletKey)
+    let join = null
+    try { join = decode(JOIN_PREFIX, request) } catch {}
+    if (!join || normalizeWalletKey(join.k) !== key) return false
+    if (!codec.verifyBinding(join.k, join.a, join.p, join.w, join.s)) return false
+    const meta = this.metas.find((m) => normalizeWalletKey(m.key || m.id) === key)
+    if (!meta) return false
+    let allowed = this.isAdmin || meta.approved === true || meta.role === 'issuer'
+    if (!allowed) {
+      try {
+        const wallet = this.opened.get(meta.id) || await this.openMeta(meta)
+        const members = await wallet.members()
+        allowed = (members || []).some((m) => m.account === this.identity.floID && m.active !== false)
+      } catch {}
+    }
+    if (!allowed) return false
+    const approvalKey = key + ':' + join.a + ':' + join.w
+    if (this.joinApprovals.has(approvalKey)) return false
+    this.joinApprovals.add(approvalKey)
+    try {
+      const role = this._takeAddRole(key, join.a)
+      const result = await this.approve(request, { role })
+      return !!(result && result.account === join.a)
+    } catch {
+      return false
+    } finally {
+      const timer = setTimeout(() => this.joinApprovals.delete(approvalKey), 60000)
+      if (timer && typeof timer.unref === 'function') timer.unref()
+    }
+  }
+
   async attachReplication (wallet) {
     return this.attachStore(wallet.store, wallet.base)
+  }
+
+  async initLegacyDirectory () {
+    if (this.legacyDirectoryReady) return this.legacyDirectoryReady
+    this.legacyDirectoryReady = (async () => {
+      const store = new Corestore(path.join(this.root, 'public-directory'))
+      const manifest = { version: 1, signers: [{ publicKey: DIRECTORY_PUBLIC_KEY }] }
+      const core = store.get({ name: 'wallets', key: DIRECTORY_PUBLIC_KEY, manifest })
+      await core.ready()
+      const swarm = new Hyperswarm()
+      swarm.on('connection', (conn) => {
+        conn.on('error', () => {})
+        this._attachDirectoryPointerChannel(conn)
+        core.replicate(conn)
+      })
+      const discovery = swarm.join(core.discoveryKey, { server: true, client: true })
+      discovery.flushed().catch(() => {})
+      this.legacyDirectoryStore = store
+      this.legacyDirectoryCore = core
+      this.legacyDirectorySwarm = swarm
+      this.legacyDirectoryDiscovery = discovery
+      return core
+    })().catch((err) => {
+      this.legacyDirectoryReady = null
+      throw err
+    })
+    return this.legacyDirectoryReady
+  }
+
+  _attachDirectoryPointerChannel (conn) {
+    if (!conn) return
+    try {
+      const mux = Protomux.from(conn)
+      const channel = mux.createChannel({ protocol: DIRECTORY_POINTER_PROTOCOL })
+      if (!channel) return
+      let message = null
+      const entry = {
+        channel,
+        send: (raw) => {
+          try { if (message) message.send(raw) } catch {}
+        }
+      }
+      message = channel.addMessage({
+        encoding: c.string,
+        onmessage: (raw) => { this._handleDirectoryPointerMessage(raw).catch(() => {}) }
+      })
+      if (!this.directoryPointerChannels) this.directoryPointerChannels = new Set()
+      this.directoryPointerChannels.add(entry)
+      let cleaned = false
+      const cleanup = () => {
+        if (cleaned) return
+        cleaned = true
+        if (this.directoryPointerChannels) this.directoryPointerChannels.delete(entry)
+      }
+      channel.onopen = () => {
+        if (this.directoryPointer) entry.send(JSON.stringify({ t: 'pointer', pointer: this.directoryPointer }))
+        else entry.send(JSON.stringify({ t: 'pointer-request' }))
+      }
+      channel.onclose = cleanup
+      if (typeof conn.on === 'function') conn.on('close', cleanup)
+      channel.open()
+    } catch {}
+  }
+
+  _broadcastDirectoryPointer () {
+    if (!this.directoryPointer || !this.directoryPointerChannels) return
+    const raw = JSON.stringify({ t: 'pointer', pointer: this.directoryPointer })
+    for (const entry of this.directoryPointerChannels) entry.send(raw)
+  }
+
+  async _handleDirectoryPointerMessage (raw) {
+    let msg = null
+    try { msg = JSON.parse(raw) } catch {}
+    if (!msg || typeof msg !== 'object') return
+    if (msg.t === 'pointer-request') {
+      this._broadcastDirectoryPointer()
+      return
+    }
+    if (msg.t === 'pointer' && msg.pointer) {
+      await this._acceptDirectoryPointer(msg.pointer)
+    }
+  }
+
+  _resolveDirectoryPointerWaiters () {
+    const waiters = this.directoryPointerWaiters.splice(0)
+    for (const waiter of waiters) {
+      try { waiter(this.directoryPointer) } catch {}
+    }
+  }
+
+  _waitForDirectoryPointer (timeoutMs) {
+    if (this.directoryPointer) return Promise.resolve(this.directoryPointer)
+    return new Promise((resolve) => {
+      let done = false
+      const finish = (pointer) => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        resolve(pointer)
+      }
+      const timer = setTimeout(() => {
+        this.directoryPointerWaiters = this.directoryPointerWaiters.filter((w) => w !== finish)
+        finish(null)
+      }, timeoutMs)
+      this.directoryPointerWaiters.push(finish)
+    })
+  }
+
+  async _acceptDirectoryPointer (pointer) {
+    if (!this._verifyDirectoryPointer(pointer)) return false
+    const current = this.directoryPointer
+    const sameKey = !!(current && current.key === pointer.key)
+    if (sameKey && (Number(current.at) || 0) >= (Number(pointer.at) || 0)) {
+      this._resolveDirectoryPointerWaiters()
+      return true
+    }
+    if (current && !sameKey && (Number(current.at) || 0) > (Number(pointer.at) || 0)) return false
+    this.directoryPointer = pointer
+    try { fs.writeFileSync(this.directoryPointerFile, JSON.stringify(pointer)) } catch {}
+    this._resolveDirectoryPointerWaiters()
+    if (sameKey && this.directoryV2) return true
+    try {
+      await this._openV2Directory(pointer, null)
+    } catch (err) {
+      console.log('[wallet] directory pointer open failed ' + (err && err.message ? err.message : err))
+    }
+    return true
+  }
+
+  async _openV2Directory (pointer, keyInfo = null) {
+    const expectedKey = keyInfo ? keyInfo.key : b4a.from(pointer.key, 'hex')
+    if (this.directoryV2 && this.directoryCore && this.directoryCore.key && this.directoryCore.key.equals(expectedKey)) {
+      return this.directoryCore
+    }
+    if (this.directorySwitching) {
+      try { await this.directorySwitching } catch {}
+      if (this.directoryV2 && this.directoryCore) return this.directoryCore
+    }
+    const run = (async () => {
+      const manifest = keyInfo
+        ? keyInfo.manifest
+        : { version: 1, signers: [{ publicKey: b4a.from(pointer.signer, 'hex') }] }
+      const key = keyInfo ? keyInfo.key : b4a.from(pointer.key, 'hex')
+      if (!keyInfo && Hypercore.key(manifest).toString('hex') !== pointer.key) {
+        throw new Error('directory pointer key mismatch')
+      }
+      const dir = path.join(this.root, 'public-directory-v2-' + key.toString('hex').slice(0, 16))
+      const store = new Corestore(dir)
+      let swarm = null
+      try {
+        const options = { name: 'wallets', key, manifest }
+        if (keyInfo) options.keyPair = keyInfo.keyPair
+        const core = store.get(options)
+        await core.ready()
+        swarm = new Hyperswarm()
+        swarm.on('connection', (conn) => {
+          conn.on('error', () => {})
+          core.replicate(conn)
+          this._attachDirectoryPointerChannel(conn)
+        })
+        const discovery = swarm.join(core.discoveryKey, { server: true, client: true })
+        discovery.flushed().catch(() => {})
+        this.directoryStore = store
+        this.directoryCore = core
+        this.directorySwarm = swarm
+        this.directoryDiscovery = discovery
+        this.directoryV2 = true
+        return core
+      } catch (err) {
+        if (swarm) {
+          try { await swarm.destroy() } catch {}
+        }
+        try { await store.close() } catch {}
+        throw err
+      }
+    })()
+    this.directorySwitching = run
+    try {
+      return await run
+    } finally {
+      if (this.directorySwitching === run) this.directorySwitching = null
+    }
   }
 
   async initDirectory () {
     if (this.directoryReady) return this.directoryReady
     this.directoryReady = (async () => {
-      const store = new Corestore(path.join(this.root, 'public-directory'))
-      const manifest = { version: 1, signers: [{ publicKey: DIRECTORY_PUBLIC_KEY }] }
-      const options = { name: 'wallets', key: DIRECTORY_PUBLIC_KEY, manifest }
+      try { await this.initLegacyDirectory() } catch {}
       if (this.isAdmin) {
-        options.keyPair = { publicKey: DIRECTORY_PUBLIC_KEY, secretKey: DIRECTORY_SECRET_KEY }
+        const info = this._directoryKeyInfo()
+        const core = await this._openV2Directory(null, info)
+        if (!this.directoryPointer || this.directoryPointer.key !== info.key.toString('hex')) {
+          this.directoryPointer = this._signDirectoryPointer(info)
+          try { fs.writeFileSync(this.directoryPointerFile, JSON.stringify(this.directoryPointer)) } catch {}
+        }
+        this._broadcastDirectoryPointer()
+        return core
       }
-      const core = store.get(options)
-      await core.ready()
-      // Each wallet swarm must own its DHT. Hyperswarm.destroy() destroys the
-    // supplied DHT unconditionally, so sharing the engine DHT here meant any
-    // wallet reconnect/close killed the messaging engine and all other wallets.
-    const swarm = new Hyperswarm()
-      swarm.on('connection', (conn) => core.replicate(conn))
-      const discovery = swarm.join(core.discoveryKey, { server: true, client: true })
-      discovery.flushed().catch(() => {})
-      this.directoryStore = store
-      this.directoryCore = core
-      this.directorySwarm = swarm
-      this.directoryDiscovery = discovery
-      return core
+      if (this.directoryPointer) {
+        try { return await this._openV2Directory(this.directoryPointer, null) } catch {}
+      }
+      const pointer = await this._waitForDirectoryPointer(4000)
+      if (pointer) {
+        try { return await this._openV2Directory(pointer, null) } catch {}
+      }
+      if (this.legacyDirectoryCore) {
+        this.directoryStore = this.legacyDirectoryStore
+        this.directoryCore = this.legacyDirectoryCore
+        this.directorySwarm = this.legacyDirectorySwarm
+        this.directoryDiscovery = this.legacyDirectoryDiscovery
+        return this.legacyDirectoryCore
+      }
+      throw new Error('directory is not available')
     })().catch((err) => {
       this.directoryReady = null
       throw err
@@ -812,19 +1413,22 @@ class WalletService {
     }
     const out = []
     const seen = new Set()
-    for await (const block of core.createReadStream({ live: false })) {
-      try {
-        const text = b4a.toString(block)
-        if (text.startsWith('{"t":"profile"')) continue
-        const entry = JSON.parse(text)
-        const clean = normalizeDirectoryEntry(entry)
-        if (!clean || seen.has(clean.key)) continue
-        seen.add(clean.key)
-        out.push(clean)
-      } catch {}
+    if (this.directoryV2) {
+      for await (const block of core.createReadStream({ live: false })) {
+        try {
+          const entry = JSON.parse(b4a.toString(block))
+          if (!entry || entry.t !== 'wallet') continue
+          if (!this._verifyDirectoryRecord(entry)) continue
+          const clean = normalizeDirectoryEntry(entry)
+          if (!clean || seen.has(clean.key)) continue
+          seen.add(clean.key)
+          out.push(clean)
+        } catch {}
+      }
     }
     for (const entry of this.directoryCache.values()) {
       if (!entry || seen.has(entry.key)) continue
+      if (!this._verifyDirectoryRecord(entry)) continue
       seen.add(entry.key)
       out.push(entry)
     }
@@ -832,19 +1436,22 @@ class WalletService {
   }
 
   rememberOwnDirectoryEntries () {
+    if (!this.isAdmin) return
     let changed = false
     for (const meta of this.metas) {
       if (!meta || !meta.key) continue
-      const entry = normalizeDirectoryEntry({
+      const clean = normalizeDirectoryEntry({
         id: meta.id || meta.key,
         key: meta.key,
         name: meta.name || 'Wallet',
         assetId: meta.assetId || '',
         cap: meta.cap || '0',
         decimals: Number.isInteger(meta.decimals) ? meta.decimals : 0,
-        issuer: meta.issuer || ADMIN_FLO_ID
+        issuer: meta.issuer || ADMIN_FLO_ID,
+        at: Number(meta.directoryAt) || Date.now()
       })
-      if (!entry) continue
+      if (!clean) continue
+      const entry = this._signDirectoryRecord(clean)
       const prev = this.directoryCache.get(entry.key)
       if (!prev || JSON.stringify(prev) !== JSON.stringify(entry)) {
         this.directoryCache.set(entry.key, entry)
@@ -866,6 +1473,7 @@ class WalletService {
     if (!Array.isArray(entries) || !entries.length) return { added: 0 }
     let added = 0
     for (const raw of entries.slice(0, 2000)) {
+      if (!this._verifyDirectoryRecord(raw)) continue
       const entry = normalizeDirectoryEntry(raw)
       if (!entry) continue
       const prev = this.directoryCache.get(entry.key)
@@ -889,6 +1497,7 @@ class WalletService {
     if (this.directoryPublishing) return this.directoryPublishing
     this.directoryPublishing = (async () => {
       const core = await this.initDirectory()
+      if (!core.writable) throw new Error('directory core is not writable')
       await Promise.race([
         core.update().catch(() => {}),
         new Promise((resolve) => setTimeout(resolve, 500))
@@ -896,16 +1505,21 @@ class WalletService {
       const known = new Set()
       for await (const block of core.createReadStream({ live: false })) {
         try {
-          const text = b4a.toString(block)
-          if (text.startsWith('{"t":"profile"')) continue
-          const entry = JSON.parse(text)
-          if (entry && entry.key) known.add(entry.key)
+          const entry = JSON.parse(b4a.toString(block))
+          if (!entry || entry.t !== 'wallet') continue
+          if (this._verifyDirectoryRecord(entry) && entry.key) known.add(entry.key)
         } catch {}
+      }
+      const appendSignedEntry = async (clean) => {
+        if (!clean || !clean.key || known.has(clean.key)) return
+        const record = this._signDirectoryRecord({ ...clean, at: Date.now() })
+        await core.append(JSON.stringify(record))
+        known.add(clean.key)
       }
       for (const meta of this.metas) {
         if (!meta || !meta.key || known.has(meta.key)) continue
         try {
-          await core.append(JSON.stringify({
+          const clean = normalizeDirectoryEntry({
             t: 'wallet',
             id: meta.id,
             key: meta.key,
@@ -914,10 +1528,23 @@ class WalletService {
             cap: meta.cap,
             decimals: Number.isInteger(meta.decimals) ? meta.decimals : 0,
             issuer: this.identity.floID
-          }))
-          known.add(meta.key)
+          })
+          await appendSignedEntry(clean)
         } catch {}
       }
+      // Migrate any readable unsigned wallet entries from the legacy directory
+      // by re-publishing them as signed records in the new directory.
+      try {
+        const legacy = this.legacyDirectoryCore || await this.initLegacyDirectory()
+        for await (const block of legacy.createReadStream({ live: false })) {
+          try {
+            const raw = JSON.parse(b4a.toString(block))
+            if (!raw || raw.t !== 'wallet') continue
+            const clean = normalizeDirectoryEntry(raw)
+            await appendSignedEntry(clean)
+          } catch {}
+        }
+      } catch {}
     })().finally(() => { this.directoryPublishing = null })
     return this.directoryPublishing
   }
@@ -1068,10 +1695,8 @@ class WalletService {
       try {
         const block = await core.get(i, { timeout: 3000 })
         if (!block || !block.length) continue
-        const text = b4a.toString(block)
-        if (!text.startsWith('{"t":"index"')) continue
-        const entry = JSON.parse(text)
-        if (entry && entry.t === 'index') latest = entry
+        const entry = JSON.parse(b4a.toString(block))
+        if (entry && entry.t === 'index' && this._verifyDirectoryRecord(entry)) latest = entry
       } catch {}
     }
     return latest
@@ -1149,8 +1774,10 @@ class WalletService {
         try {
           const fingerprint = JSON.stringify(index.wallets)
           if (fingerprint !== this._lastIndexFingerprint) {
-            await core.append(JSON.stringify(index))
+            const record = this._signDirectoryRecord({ ...index, at: index.at || Date.now() })
+            await core.append(JSON.stringify(record))
             this._lastIndexFingerprint = fingerprint
+            audit('directory-index-published', { wallets: index.wallets.length, source: 'publish' })
           }
           this.indexError = null
         } catch (err) {
@@ -1159,239 +1786,6 @@ class WalletService {
       } while (this.indexDirty)
     })().finally(() => { this.indexPublishing = null })
     return this.indexPublishing
-  }
-
-  _rememberDhtSeq (publicKey, seq) {
-    if (!publicKey || !Number.isFinite(seq) || seq <= 0) return
-    const key = b4a.toString(publicKey, 'hex')
-    const prev = this._lastDhtSeq.get(key) || 0
-    if (seq > prev) this._lastDhtSeq.set(key, seq)
-  }
-
-  _knownDhtSeq (publicKey, extraSeq = 0) {
-    const key = publicKey ? b4a.toString(publicKey, 'hex') : ''
-    const cached = key ? (this._lastDhtSeq.get(key) || 0) : 0
-    return Math.max(cached, Number.isFinite(extraSeq) ? extraSeq : 0)
-  }
-
-  async _fetchMutableRecord (keyPair, options = {}) {
-    const dht = await this.getDht()
-    const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 3500
-    const queryOpts = {}
-    if (Number.isFinite(options.seq) && options.seq > 0) queryOpts.seq = options.seq
-    const record = await Promise.race([
-      dht.mutableGet(keyPair.publicKey, queryOpts),
-      new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs))
-    ])
-    if (record && Number.isFinite(record.seq)) {
-      this._rememberDhtSeq(keyPair.publicKey, record.seq)
-    }
-    return record
-  }
-
-  async publishChunkedDht (keyPair, bytes, options = {}) {
-    if (!bytes || !bytes.length) return null
-    const startedAt = Date.now()
-    const dht = await this.getDht()
-    const chunkSize = 900
-    const leaves = []
-    for (let i = 0; i < bytes.length; i += chunkSize) {
-      const chunk = bytes.subarray(i, Math.min(i + chunkSize, bytes.length))
-      leaves.push(b4a.concat([b4a.from([0x4c]), chunk]))
-    }
-    const concurrency = 12
-    const putWithRetry = async (payload) => {
-      let lastErr = null
-      for (let attempt = 0; attempt < 3; attempt += 1) {
-        try {
-          const res = await Promise.race([
-            dht.immutablePut(payload),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('immutablePut timeout')), 25000))
-          ])
-          if (res && res.hash) return res
-        } catch (err) {
-          lastErr = err
-        }
-        if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)))
-      }
-      throw lastErr || new Error('immutablePut failed')
-    }
-    const putAll = async (items) => {
-      const out = new Array(items.length)
-      let nextIdx = 0
-      const workers = Math.min(concurrency, items.length)
-      await Promise.all(Array.from({ length: workers }, async () => {
-        while (true) {
-          const idx = nextIdx
-          nextIdx += 1
-          if (idx >= items.length) return
-          const result = await putWithRetry(items[idx])
-          out[idx] = b4a.toString(result.hash, 'hex')
-        }
-      }))
-      return out
-    }
-    let hashes = await putAll(leaves)
-    const leafCount = hashes.length
-    const maxChildren = 14
-    while (hashes.length > 1) {
-      const nodes = []
-      for (let i = 0; i < hashes.length; i += maxChildren) {
-        const group = hashes.slice(i, i + maxChildren)
-        nodes.push(b4a.concat([b4a.from([0x4e]), b4a.from(JSON.stringify(group))]))
-      }
-      hashes = await putAll(nodes)
-    }
-    const root = hashes[0]
-    const headerValue = {
-      v: 2,
-      at: Date.now(),
-      root,
-      length: bytes.length,
-      sha256: sha256Hex(bytes)
-    }
-    if (options && Number.isFinite(options.version)) headerValue.version = options.version
-    const header = b4a.from(JSON.stringify(headerValue))
-    if (header.length > 1000) throw new Error('DHT header too large')
-    const minSeq = this._knownDhtSeq(keyPair.publicKey, Number(options.minSeq) || 0)
-    let current = await this._fetchMutableRecord(keyPair, { seq: minSeq > 0 ? minSeq : 0, timeoutMs: 8000 })
-    if (!current && minSeq === 0) {
-      current = await this._fetchMutableRecord(keyPair, { timeoutMs: 8000 })
-    }
-    const currentSeq = current && Number.isFinite(current.seq) ? current.seq : 0
-    const seq = Math.max(currentSeq, minSeq) + 1
-    const putResult = await dht.mutablePut(keyPair, header, { seq })
-    this._rememberDhtSeq(keyPair.publicKey, seq)
-    const ms = Date.now() - startedAt
-    console.log(`[wallet] dht-put seq=${seq} currentSeq=${currentSeq} minSeq=${minSeq} chunks=${leafCount} closest=${putResult && putResult.closestNodes ? putResult.closestNodes.length : 0} ms=${ms}`)
-    return { chunks: leafCount, headerBytes: header.length, length: bytes.length, seq, header }
-  }
-
-  async fetchChunkedDht (keyPair, options = {}) {
-    const startedAt = Date.now()
-    const log = options && options.log
-    let fetchedNodes = 0
-    try {
-      const dht = await this.getDht()
-      const record = await this._fetchMutableRecord(keyPair, { timeoutMs: 6000 })
-      if (!record || !record.value) {
-        if (log) console.log(`[wallet] dht-fetch ${log} miss=no-header ms=${Date.now() - startedAt}`)
-        return null
-      }
-      let header = null
-      try { header = JSON.parse(b4a.toString(record.value)) } catch {}
-      if (!header) {
-        if (log) console.log(`[wallet] dht-fetch ${log} miss=bad-header ms=${Date.now() - startedAt}`)
-        return null
-      }
-
-      const getImmutable = async (hash, timeoutMs = 5000) => {
-        const key = b4a.from(hash, 'hex')
-        for (let attempt = 0; attempt < 3; attempt += 1) {
-          const node = await Promise.race([
-            dht.immutableGet(key).catch(() => null),
-            new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs))
-          ])
-          if (node && node.value && node.value.length) return node.value
-          if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)))
-        }
-        return null
-      }
-
-      // Legacy flat chunk list (0.8.x).
-      if (Array.isArray(header.chunks) && typeof header.length === 'number') {
-        const parts = []
-        let total = 0
-        for (const hash of header.chunks) {
-          if (!/^[0-9a-f]{64}$/i.test(String(hash))) return null
-          const val = await getImmutable(hash)
-          if (!val) {
-            if (log) console.log(`[wallet] dht-fetch ${log} miss=legacy-chunk ms=${Date.now() - startedAt}`)
-            return null
-          }
-          parts.push(val)
-          total += val.length
-          fetchedNodes += 1
-        }
-        if (total !== header.length) return null
-        if (log) console.log(`[wallet] dht-fetch ${log} ok bytes=${total} nodes=${fetchedNodes} seq=${record.seq || 0} ms=${Date.now() - startedAt}`)
-        return b4a.concat(parts)
-      }
-
-      if (header.v !== 2 || !/^[0-9a-f]{64}$/i.test(String(header.root || ''))) {
-        if (log) console.log(`[wallet] dht-fetch ${log} miss=bad-v2-header ms=${Date.now() - startedAt}`)
-        return null
-      }
-      const concurrency = 16
-      let active = 0
-      const queue = []
-      const acquire = () => new Promise((resolve) => {
-        if (active < concurrency) {
-          active += 1
-          resolve()
-        } else {
-          queue.push(resolve)
-        }
-      })
-      const release = () => {
-        const next = queue.shift()
-        if (next) next()
-        else active -= 1
-      }
-      const getNode = async (hash) => {
-        await acquire()
-        try {
-          const val = await getImmutable(hash, 6000)
-          if (!val) throw new Error('missing DHT chunk ' + String(hash).slice(0, 8))
-          fetchedNodes += 1
-          return val
-        } finally {
-          release()
-        }
-      }
-      const walk = async (hash, depth) => {
-        if (depth > 32) throw new Error('DHT tree too deep')
-        const value = await getNode(hash)
-        const tag = value[0]
-        if (tag === 0x4c) return value.subarray(1)
-        if (tag === 0x4e) {
-          let children = null
-          try { children = JSON.parse(b4a.toString(value.subarray(1))) } catch {}
-          if (!Array.isArray(children)) throw new Error('invalid DHT tree node')
-          const chunks = await Promise.all(children.map((child) => walk(child, depth + 1)))
-          return b4a.concat(chunks)
-        }
-        throw new Error('invalid DHT chunk tag')
-      }
-      const data = await walk(header.root, 0)
-      if (data.length !== header.length) {
-        if (log) console.log(`[wallet] dht-fetch ${log} miss=incomplete length-mismatch got=${data.length} want=${header.length} ms=${Date.now() - startedAt}`)
-        return null
-      }
-      if (header.sha256 && sha256Hex(data) !== header.sha256) {
-        if (log) console.log(`[wallet] dht-fetch ${log} miss=corrupt hash-mismatch ms=${Date.now() - startedAt}`)
-        return null
-      }
-      if (log) console.log(`[wallet] dht-fetch ${log} ok bytes=${data.length} nodes=${fetchedNodes} seq=${record.seq || 0} ms=${Date.now() - startedAt}`)
-      return data
-    } catch (err) {
-      if (log) console.log(`[wallet] dht-fetch ${log} fail=${err && err.message ? err.message : err} nodes=${fetchedNodes} ms=${Date.now() - startedAt}`)
-      return null
-    }
-  }
-
-  async fetchChunkedDhtRecord (keyPair, options = {}) {
-    try {
-      const record = await this._fetchMutableRecord(keyPair, options)
-      if (!record || !record.value) return null
-      const header = JSON.parse(b4a.toString(record.value))
-      return { header, seq: Number.isFinite(record.seq) ? record.seq : 0 }
-    } catch { return null }
-  }
-
-  async fetchChunkedDhtHeader (keyPair, options = {}) {
-    const rec = await this.fetchChunkedDhtRecord(keyPair, options)
-    return rec ? rec.header : null
   }
 
   async _verifyAdminRestoreReady (meta, wallet) {
@@ -1464,6 +1858,7 @@ class WalletService {
     let restored = 0
     for (const meta of this.metas) {
       if (!meta.needsBackup) continue
+      audit('restore-start', { wallet: shortId(meta.key || meta.id) })
       const label = String(meta.name || meta.id).slice(0, 24)
       try {
         const wallet = this.opened.get(meta.id) || await this.openMeta(meta)
@@ -1474,6 +1869,7 @@ class WalletService {
         const verification = await this._verifyAdminRestoreReady(meta, wallet)
         if (!verification.ok) {
           console.log(`[wallet] restore incomplete ${label} reason=${verification.reason}`)
+          audit('restore-failed', { wallet: shortId(meta.key || meta.id), reason: verification.reason })
           continue
         }
         delete meta.imported
@@ -1484,15 +1880,412 @@ class WalletService {
         try { this.save() } catch {}
         restored += 1
         console.log(`[wallet] restored from peers ${label} version=${meta.ledgerVersion} writer=${meta.writerLength}`)
+        audit('restore-complete', {
+          wallet: shortId(meta.key || meta.id),
+          viewVersion: meta.ledgerVersion,
+          writerLength: meta.writerLength
+        })
       } catch (err) {
         console.log(`[wallet] peer restore failed ${label} ${err && err.message ? err.message : err}`)
+        audit('restore-failed', { wallet: shortId(meta.key || meta.id), error: shortError(err) })
       }
     }
     return { restored }
   }
 
-  scheduleAdminBackup () {
-    // Admin profile and token ledgers are replicated through peers now.
+  async walletReplicationSummary (meta, wallet) {
+    if (!wallet || !wallet.base) throw new Error('wallet unavailable')
+    const base = wallet.base
+    const walletKey = normalizeWalletKey((base.key && base.key.toString('hex')) || (meta && (meta.key || meta.id)))
+    const viewVersion = Number(base.view && base.view.version) || 0
+    const indexedLength = Number(base.indexedLength) || 0
+    const signedLength = Number(base.signedLength) || 0
+    const systemLength = Number(base.core && base.core.length) || 0
+    let systemHash = ''
+    if (base.core && typeof base.core.treeHash === 'function') {
+      try {
+        systemHash = b4a.toString(await base.core.treeHash(indexedLength), 'hex')
+      } catch (err) {
+        audit('admin-backup-mismatch', { reason: 'system-hash-failed', error: shortError(err) })
+      }
+    }
+    const seenWriterKeys = new Set()
+    const addWriterKey = (raw) => {
+      if (!raw) return
+      const key = typeof raw === 'string' ? raw : raw.toString('hex')
+      if (/^[0-9a-f]{64}$/i.test(key)) seenWriterKeys.add(key.toLowerCase())
+    }
+    const local = base.local
+    const localKey = local && local.key ? local.key.toString('hex') : ''
+    addWriterKey(localKey)
+    const writerMap = base.activeWriters && base.activeWriters.map
+    if (writerMap) {
+      for (const [key] of writerMap) addWriterKey(key)
+    }
+    const sys = base.system
+    if (sys) {
+      for (const idx of sys.indexers || []) addWriterKey(idx && idx.key)
+      for (const key of sys.pendingIndexers || []) addWriterKey(key)
+      for (const head of sys.heads || []) addWriterKey(head && head.key)
+    }
+    const linearizer = base.linearizer
+    if (linearizer) {
+      for (const idx of linearizer.indexers || []) addWriterKey(idx && idx.core && idx.core.key)
+      for (const node of linearizer.heads || []) addWriterKey(node && node.writer && node.writer.core && node.writer.core.key)
+    }
+    for (const prefix of ['writers/', 'bindings/']) {
+      try {
+        for await (const entry of base.view.createReadStream({ gte: prefix, lt: prefix.slice(0, -1) + '0' })) {
+          addWriterKey(String(entry.key || '').split('/')[1])
+        }
+      } catch {}
+    }
+    const writers = []
+    for (const key of seenWriterKeys) {
+      try {
+        const core = wallet.store.get({ key: b4a.from(key, 'hex'), valueEncoding: 'binary' })
+        try {
+          await core.ready()
+          const length = Number(core.length) || 0
+          if (length > 0) {
+            let complete = false
+            try {
+              complete = typeof core.has === 'function' ? await core.has(0, length) : false
+            } catch {}
+            writers.push({ key, length, complete })
+          }
+        } finally {
+          await core.close().catch(() => {})
+        }
+      } catch {}
+    }
+    writers.sort((a, b) => a.key.localeCompare(b.key))
+    return {
+      v: 1,
+      walletKey,
+      viewVersion,
+      indexedLength,
+      signedLength,
+      systemLength,
+      systemHash,
+      writers
+    }
+  }
+
+  _backupSummariesMatch (expected, actual) {
+    if (!expected || !actual || expected.v !== 1 || actual.v !== 1) return false
+    if (normalizeWalletKey(expected.walletKey) !== normalizeWalletKey(actual.walletKey)) return false
+    if (Number(expected.viewVersion) !== Number(actual.viewVersion)) return false
+    if (Number(expected.indexedLength) !== Number(actual.indexedLength)) return false
+    if (Number(expected.indexedLength) > 0 && (!expected.systemHash || !actual.systemHash)) return false
+    if (String(expected.systemHash || '') !== String(actual.systemHash || '')) return false
+    const ew = Array.isArray(expected.writers) ? expected.writers : []
+    const aw = Array.isArray(actual.writers) ? actual.writers : []
+    if (ew.length !== aw.length) return false
+    for (let i = 0; i < ew.length; i += 1) {
+      if (String(ew[i].key) !== String(aw[i].key)) return false
+      if (Number(ew[i].length) !== Number(aw[i].length)) return false
+      if (ew[i].complete !== true || aw[i].complete !== true) return false
+    }
+    return true
+  }
+
+  async _activeMembers (wallet) {
+    let members = []
+    try { members = await wallet.members() } catch { return [] }
+    const out = new Set()
+    for (const raw of Array.isArray(members) ? members : []) {
+      if (!raw) continue
+      if (typeof raw === 'object' && raw.active === false) continue
+      const account = typeof raw === 'string' ? raw : raw.account
+      if (!account || account === this.identity.floID) continue
+      out.add(account)
+    }
+    return [...out]
+  }
+
+  async _onlineActiveMembers (wallet) {
+    const active = await this._activeMembers(wallet)
+    if (!active.length) return []
+    let online = []
+    try { online = this.onlinePeerIds ? this.onlinePeerIds() : [] } catch {}
+    const onlineSet = new Set(Array.isArray(online) ? online : [])
+    return active.filter((account) => onlineSet.has(account))
+  }
+
+  _finishBackupWaiter (requestId, result) {
+    const waiter = this.backupWaiters.get(requestId)
+    if (!waiter || waiter.settled) return
+    waiter.settled = true
+    if (waiter.timer) {
+      clearTimeout(waiter.timer)
+      waiter.timer = null
+    }
+    this.backupWaiters.delete(requestId)
+    waiter.resolve(result)
+  }
+
+  async requestBackupReceipts (meta, wallet, timeoutMs = 8000) {
+    const activeMembers = await this._activeMembers(wallet)
+    if (!activeMembers.length) return { ok: false, reason: 'no-active-member' }
+    const onlineEngine = await this._onlineActiveMembers(wallet)
+    const walletKey = normalizeWalletKey(meta.key || meta.id)
+    const swarmEntries = this.joinChannels && this.joinChannels.get(walletKey)
+      ? [...this.joinChannels.get(walletKey)]
+      : []
+    if (!onlineEngine.length && !swarmEntries.length) return { ok: false, reason: 'no-online-member' }
+    if (!this.sendControl && !swarmEntries.length) return { ok: false, reason: 'no-control-channel' }
+    let expected = null
+    try {
+      expected = await this.walletReplicationSummary(meta, wallet)
+    } catch (err) {
+      return { ok: false, reason: 'summary-failed', error: shortError(err) }
+    }
+    if ((expected.indexedLength > 0 && !expected.systemHash) ||
+        (expected.writers || []).some((w) => w.complete !== true)) {
+      return { ok: false, reason: 'writer-blocks-incomplete' }
+    }
+    const requestId = 'bk-' + Date.now() + '-' + b4a.toString(crypto.randomBytes(4), 'hex')
+    const waiter = {
+      targets: new Set(activeMembers),
+      walletKey,
+      expected,
+      settled: false,
+      resolve: null,
+      timer: null
+    }
+    const resultPromise = new Promise((resolve) => { waiter.resolve = resolve })
+    waiter.timer = setTimeout(() => {
+      this._finishBackupWaiter(requestId, { ok: false, reason: 'timeout' })
+    }, Math.max(1000, Number(timeoutMs) || 8000))
+    if (waiter.timer && typeof waiter.timer.unref === 'function') waiter.timer.unref()
+    this.backupWaiters.set(requestId, waiter)
+    audit('admin-backup-check', {
+      wallet: shortId(meta.key || meta.id),
+      candidates: activeMembers.length,
+      enginePeers: onlineEngine.length,
+      swarmChannels: swarmEntries.length,
+      viewVersion: expected.viewVersion,
+      indexedLength: expected.indexedLength
+    })
+    let sentAny = false
+    if (swarmEntries.length) {
+      const body = {
+        v: 1,
+        app: 'wallet-backup-check',
+        type: 'BACKUP_CHECK',
+        admin: this.identity.floID,
+        walletKey: meta.key || meta.id,
+        requestId,
+        expected,
+        at: Date.now(),
+        pubKey: this.identity.pubKey,
+        signer: this.identity.floID
+      }
+      const proof = codec.signOperation(body, this.identity.privKey)
+      const payload = JSON.stringify({ t: 'backup-check', request: proof })
+      for (const entry of swarmEntries) {
+        try {
+          if (entry.send(payload)) sentAny = true
+        } catch {}
+      }
+    }
+    if (this.sendControl && onlineEngine.length) {
+      await Promise.all(onlineEngine.map(async (to) => {
+        try {
+          await this.sendControl(to, {
+            op: 'backup-check',
+            requestId,
+            walletKey: meta.key || meta.id,
+            expected,
+            at: Date.now()
+          })
+          sentAny = true
+        } catch (err) {
+          audit('admin-backup-missing', {
+            wallet: shortId(meta.key || meta.id),
+            peer: shortId(to),
+            reason: 'send-failed',
+            error: shortError(err)
+          })
+        }
+      }))
+    }
+    if (!waiter.settled && !sentAny) {
+      this._finishBackupWaiter(requestId, { ok: false, reason: 'send-failed' })
+    }
+    return resultPromise
+  }
+
+  async handleBackupCheck (from, payload) {
+    if (from !== ADMIN_FLO_ID) {
+      audit('admin-backup-check-rejected', { peer: shortId(from), reason: 'not-admin' })
+      return null
+    }
+    const walletKey = normalizeWalletKey(payload && payload.walletKey)
+    if (!walletKey) return null
+    const meta = this.metas.find((m) => normalizeWalletKey(m.key || m.id) === walletKey)
+    if (!meta) return null
+    try {
+      const wallet = this.opened.get(meta.id) || await this.openMeta(meta)
+      await Promise.race([
+        wallet.update().catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, 1500))
+      ])
+      const members = await wallet.members().catch(() => [])
+      const me = (members || []).find((m) => (typeof m === 'string' ? m : m && m.account) === this.identity.floID)
+      if (!me || (typeof me === 'object' && me.active === false)) return null
+      const summary = await this.walletReplicationSummary(meta, wallet)
+      audit('admin-backup-check-received', {
+        wallet: shortId(walletKey),
+        request: shortId(payload && payload.requestId),
+        viewVersion: summary.viewVersion
+      })
+      return {
+        op: 'backup-receipt',
+        requestId: String(payload && payload.requestId || ''),
+        walletKey: meta.key || walletKey,
+        account: this.identity.floID,
+        summary,
+        at: Date.now()
+      }
+    } catch (err) {
+      audit('admin-backup-check-received', {
+        wallet: shortId(walletKey),
+        failed: true,
+        error: shortError(err)
+      })
+      return null
+    }
+  }
+
+  handleBackupReceipt (from, payload) {
+    const requestId = String(payload && payload.requestId || '')
+    const waiter = this.backupWaiters.get(requestId)
+    if (!waiter || waiter.settled) return false
+    if (!waiter.targets.has(from)) {
+      audit('admin-backup-mismatch', { reason: 'unexpected-peer', peer: shortId(from), wallet: shortId(waiter.walletKey) })
+      return false
+    }
+    if (payload && payload.account && String(payload.account) !== from) {
+      audit('admin-backup-mismatch', { reason: 'account-mismatch', peer: shortId(from), wallet: shortId(waiter.walletKey) })
+      return false
+    }
+    const walletKey = normalizeWalletKey(payload && payload.walletKey)
+    if (walletKey !== waiter.walletKey) {
+      audit('admin-backup-mismatch', { reason: 'wallet-mismatch', peer: shortId(from), wallet: shortId(walletKey) })
+      return false
+    }
+    if (!this._backupSummariesMatch(waiter.expected, payload.summary)) {
+      audit('admin-backup-mismatch', {
+        wallet: shortId(walletKey),
+        peer: shortId(from),
+        expectedView: waiter.expected.viewVersion,
+        gotView: payload.summary && payload.summary.viewVersion,
+        expectedIndexed: waiter.expected.indexedLength,
+        gotIndexed: payload.summary && payload.summary.indexedLength
+      })
+      waiter.targets.delete(from)
+      if (!waiter.targets.size) this._finishBackupWaiter(requestId, { ok: false, reason: 'mismatch' })
+      return false
+    }
+    audit('admin-backup-acked', {
+      wallet: shortId(walletKey),
+      peer: shortId(from),
+      viewVersion: Number(payload.summary.viewVersion) || 0,
+      indexedLength: Number(payload.summary.indexedLength) || 0
+    })
+    this._finishBackupWaiter(requestId, {
+      ok: true,
+      from,
+      account: from,
+      summary: payload.summary
+    })
+    return true
+  }
+
+  _recordBackupAck (meta, result) {
+    if (!meta || !result || !result.summary) return
+    meta.backupVerifiedAt = Date.now()
+    meta.backupVerifiedBy = shortId(result.account || result.from || '')
+    meta.backedUpViewVersion = Number(result.summary.viewVersion) || 0
+    meta.backedUpSystemHash = String(result.summary.systemHash || '')
+    try { this.save() } catch {}
+  }
+
+  async _backupStillCurrent (meta, wallet, result) {
+    if (!result || !result.ok || !result.summary) return false
+    try {
+      const current = await this.walletReplicationSummary(meta, wallet)
+      return this._backupSummariesMatch(current, result.summary)
+    } catch {
+      return false
+    }
+  }
+
+  scheduleAdminBackup (id, delayMs = 8000) {
+    if (!this.isAdmin || this._bgBackupClosing || this.adminHandoffRunning || !id) return
+    this._bgBackupDirty.add(id)
+    if (this._bgBackupTimer) {
+      clearTimeout(this._bgBackupTimer)
+      this._bgBackupTimer = null
+    }
+    this._bgBackupTimer = setTimeout(() => {
+      this._bgBackupTimer = null
+      this._runBackgroundAdminBackup().catch(() => {})
+    }, Math.max(100, Number(delayMs) || 8000))
+    if (this._bgBackupTimer && typeof this._bgBackupTimer.unref === 'function') this._bgBackupTimer.unref()
+  }
+
+  _runBackgroundAdminBackup () {
+    if (!this.isAdmin || this._bgBackupClosing || this.adminHandoffRunning || this._bgBackupRunning || !this._bgBackupDirty.size) {
+      return this._bgBackupRunning
+    }
+    this._bgBackupRunning = (async () => {
+      while (this._bgBackupDirty.size && !this._bgBackupClosing && !this.adminHandoffRunning) {
+        const nextId = this._bgBackupDirty.values().next().value
+        this._bgBackupDirty.delete(nextId)
+        const meta = this.metas.find((m) => m.id === nextId || normalizeWalletKey(m.key || m.id) === normalizeWalletKey(nextId))
+        if (!meta || meta.needsBackup) continue
+        this._bgBackupRunningId = meta.id
+        try {
+          const wallet = this.opened.get(meta.id) || await this.openMeta(meta)
+          await Promise.race([
+            wallet.update().catch(() => {}),
+            new Promise((resolve) => setTimeout(resolve, 1500))
+          ])
+          let result = await this.requestBackupReceipts(meta, wallet, 6000)
+          if (result.ok && !this._bgBackupClosing && !(await this._backupStillCurrent(meta, wallet, result))) {
+            result = { ok: false, reason: 'state-changed' }
+          }
+          if (result.ok) {
+            this._recordBackupAck(meta, result)
+          } else {
+            audit('admin-backup-missing', {
+              wallet: shortId(meta.key || meta.id),
+              reason: result.reason || 'no-receipt',
+              source: 'background'
+            })
+          }
+        } catch (err) {
+          audit('admin-backup-missing', {
+            wallet: shortId(meta.key || meta.id),
+            reason: 'error',
+            error: shortError(err),
+            source: 'background'
+          })
+        } finally {
+          this._bgBackupRunningId = null
+        }
+      }
+    })().finally(() => {
+      this._bgBackupRunning = null
+      this._bgBackupRunningId = null
+      if (this._bgBackupDirty.size && !this._bgBackupClosing && !this.adminHandoffRunning) {
+        this.scheduleAdminBackup(this._bgBackupDirty.values().next().value, 2000)
+      }
+    })
+    return this._bgBackupRunning
   }
 
   async handoffAdminWallets () {
@@ -1511,12 +2304,28 @@ class WalletService {
       this.onProgress?.(step)
     }
     this.adminHandoffRunning = (async () => {
+      if (this._bgBackupRunning) {
+        const activeMeta = this.metas.find((m) => m.id === this._bgBackupRunningId)
+        report('admin-handoff-wallet 1/' + this.metas.length + ' ' + ((activeMeta && activeMeta.name) || 'Wallet'))
+        try { await this._bgBackupRunning } catch {}
+      }
       let failed = 0
+      let missing = 0
+      let published = 0
       const wallets = []
       const total = this.metas.length
       report('admin-handoff-start ' + total)
+      audit('admin-handoff-start', { wallets: total })
       for (let i = 0; i < total; i += 1) {
+        if (this._bgBackupClosing) {
+          missing += total - i
+          break
+        }
         const meta = this.metas[i]
+        if (!meta) {
+          failed += 1
+          continue
+        }
         report(`admin-handoff-wallet ${i + 1}/${total} ${meta.name || 'Token'}`)
         try {
           const wallet = this.opened.get(meta.id) || await this.openMeta(meta)
@@ -1524,22 +2333,68 @@ class WalletService {
             wallet.update().catch(() => {}),
             new Promise((resolve) => setTimeout(resolve, 1500))
           ])
-          wallets.push({ name: meta.name || meta.id, published: true, needsBackup: !!meta.needsBackup, missing: false, failed: false })
+          let result = await this.requestBackupReceipts(meta, wallet, 8000)
+          if (!result.ok && (result.reason === 'timeout' || result.reason === 'mismatch') && !this._bgBackupClosing) {
+            result = await this.requestBackupReceipts(meta, wallet, 8000)
+          }
+          if (result.ok && !this._bgBackupClosing && !(await this._backupStillCurrent(meta, wallet, result))) {
+            result = { ok: false, reason: 'state-changed' }
+          }
+          const ack = !!result.ok
+          if (ack) {
+            this._recordBackupAck(meta, result)
+            published += 1
+          } else {
+            missing += 1
+            audit('admin-backup-missing', {
+              wallet: shortId(meta.key || meta.id),
+              reason: result.reason || 'no-receipt',
+              source: 'handoff'
+            })
+          }
+          wallets.push({
+            name: meta.name || meta.id,
+            published: ack,
+            needsBackup: !!meta.needsBackup,
+            missing: !ack,
+            failed: false,
+            ...(ack
+              ? { peer: shortId(result.from) }
+              : { reason: result.reason || 'no-receipt' })
+          })
         } catch (err) {
           failed += 1
-          wallets.push({ name: meta.name || meta.id, published: false, missing: false, failed: true, error: err && err.message ? err.message : String(err) })
+          audit('admin-backup-missing', {
+            wallet: shortId(meta.key || meta.id),
+            reason: 'error',
+            error: shortError(err),
+            source: 'handoff'
+          })
+          wallets.push({ name: meta.name || meta.id, published: false, missing: true, failed: true, error: err && err.message ? err.message : String(err) })
           console.log(`[wallet] admin handoff failed ${String(meta.name || meta.id)} ${err && err.message ? err.message : err}`)
         }
       }
-      let ok = failed === 0
-      try {
-        await this.publishAdminProfile({ allowDuringHandoff: true })
-      } catch (err) {
-        ok = false
-        console.log('[wallet] admin profile publish failed ' + (err && err.message ? err.message : err))
+      let ok = failed === 0 && missing === 0
+      if (this._bgBackupClosing) ok = false
+      if (!this._bgBackupClosing) {
+        try {
+          await this.publishAdminProfile({ allowDuringHandoff: true })
+        } catch (err) {
+          ok = false
+          audit('admin-backup-missing', { reason: 'profile-publish-failed', error: shortError(err), source: 'handoff' })
+          console.log('[wallet] admin profile publish failed ' + (err && err.message ? err.message : err))
+        }
       }
       const pending = wallets.filter((w) => w.needsBackup).length
-      return { ok: ok && pending === 0, published: wallets.filter((w) => w.published).length, missing: 0, pending, failed, wallets }
+      const finalOk = ok && pending === 0
+      audit(finalOk ? 'admin-handoff-verified' : 'admin-handoff-blocked', {
+        wallets: total,
+        published,
+        missing,
+        pending,
+        failed
+      })
+      return { ok: finalOk, published, missing, pending, failed, wallets }
     })().finally(() => { this.adminHandoffRunning = null })
     return this.adminHandoffRunning
   }
@@ -1614,17 +2469,19 @@ class WalletService {
     ])
     for (let i = core.length - 1; i >= 0; i -= 1) {
       try {
-        const block = await core.get(i)
+        const block = await core.get(i, { timeout: 3000 })
         if (!block || !block.length) continue
         const head = b4a.toString(block.subarray(0, Math.min(block.length, 32)))
         if (!head.startsWith('{"t":"profile"')) continue
         const text = b4a.toString(block)
         const rec = JSON.parse(text)
         if (!rec || rec.t !== 'profile' || !rec.payload || !rec.sig) continue
+        if (!this._verifyDirectoryRecord(rec)) continue
         let plain = null
         try {
           plain = floCrypto.decryptData(rec.payload, this.identity.privKey)
-          if (!floCrypto.verifySign(plain, rec.sig, this.identity.pubKey)) {
+          const verifyKey = rec.pubKey || this.identity.pubKey
+          if (!floCrypto.verifySign(plain, rec.sig, verifyKey)) {
             console.log('[wallet] admin profile record rejected: bad signature')
             continue
           }
@@ -1693,7 +2550,7 @@ class WalletService {
     const sig = floCrypto.signData(plain, this.identity.privKey)
     const core = await this.initDirectory()
     if (!core.writable) throw new Error('directory core is not writable')
-    const record = JSON.stringify({ t: 'profile', v: 2, at: Date.now(), fp, payload, sig })
+    const record = JSON.stringify(this._signDirectoryRecord({ t: 'profile', v: 2, at: Date.now(), fp, payload, sig }))
     await core.append(record)
     console.log(`[wallet] admin profile published to directory wallets=${wallets.length} bytes=${record.length} fp=${fp.slice(0, 8)}`)
     return { published: true, fp }
@@ -1709,6 +2566,7 @@ class WalletService {
       if (!raw || !/^[0-9a-f]{64}$/i.test(String(raw.key || ''))) continue
       const key = String(raw.key).toLowerCase()
       const id = String(raw.id || key)
+      if (this.ignored && (this.ignored.has(key) || this.ignored.has(id))) continue
       const existing = this.metas.find((m) => m.key === key || m.id === id)
       const clean = {
         id,
@@ -1754,6 +2612,7 @@ class WalletService {
     if (changed) {
       this.save()
       this.rememberOwnDirectoryEntries()
+      audit('admin-data-fetched', { wallets: profile.wallets.length, changed: true })
       console.log(`[wallet] admin profile imported wallets=${profile.wallets.length} total=${this.metas.length}`)
     }
     return { fetched: true, changed }
@@ -2015,6 +2874,14 @@ class WalletService {
   }
 
   async syncPending () {
+    if (this.pendingSyncing) return this.pendingSyncing
+    const run = this._syncPending()
+      .finally(() => { if (this.pendingSyncing === run) this.pendingSyncing = null })
+    this.pendingSyncing = run
+    return run
+  }
+
+  async _syncPending () {
     let changed = false
     for (const pending of [...(this.pending || [])]) {
       try {
@@ -2275,12 +3142,18 @@ class WalletService {
 
   async openMeta (meta, options = {}) {
     if (!meta) throw new Error('wallet not found')
+    const id = normalizeWalletKey(meta.id) || normalizeWalletKey(meta.key)
+    const keyId = normalizeWalletKey(meta.key)
+    if (!id) throw new Error('wallet not found')
     this.onProgress?.('openMeta:start')
-    while (!options.allowDuringRestore && this.restoring.has(meta.id)) {
-      await this.restoring.get(meta.id).catch(() => {})
+    while (!options.allowDuringRestore && (this.restoring.has(id) || (keyId && this.restoring.has(keyId)))) {
+      const pendingRestore = this.restoring.get(id) || this.restoring.get(keyId)
+      await pendingRestore.catch(() => {})
     }
-    if (this.opened.has(meta.id)) return this.opened.get(meta.id)
-    if (this.opening.has(meta.id)) return this.opening.get(meta.id)
+    if (this.opened.has(id)) return this.opened.get(id)
+    if (keyId && this.opened.has(keyId)) return this.opened.get(keyId)
+    if (this.opening.has(id)) return this.opening.get(id)
+    if (keyId && this.opening.has(keyId)) return this.opening.get(keyId)
     const opening = (async () => {
       // Use the stored writer keypair whenever we have it, so reopening a
       // holder (or admin) wallet keeps its registered writer instead of
@@ -2316,16 +3189,20 @@ class WalletService {
             ' meta=' + meta.writerKey.slice(0, 8) + ' local=' + localKey.slice(0, 8))
         }
       }
-      this.opened.set(meta.id, wallet)
+      this.opened.set(id, wallet)
+      audit('wallet-open', { wallet: shortId(meta.key || id) })
       await this.attachReplication(wallet)
       await this.maybeRepairView(wallet)
       return wallet
-    })()
-    this.opening.set(meta.id, opening)
+    })().catch((err) => {
+      audit('wallet-open-failed', { wallet: shortId(meta.key || id), error: shortError(err) })
+      throw err
+    })
+    this.opening.set(id, opening)
     try {
       return await opening
     } finally {
-      this.opening.delete(meta.id)
+      this.opening.delete(id)
     }
   }
 
@@ -2377,6 +3254,7 @@ class WalletService {
   }
 
   list () {
+    this.metas = this._dedupeMetas()
     const metas = this.isAdmin
       ? this.metas
       : this.metas.filter((m) => !m.account || m.account === this.identity.floID)
@@ -2387,7 +3265,8 @@ class WalletService {
   }
 
   getMeta (id) {
-    const meta = id ? this.metas.find((m) => m.id === id) : this.metas[0]
+    const wanted = normalizeWalletKey(id)
+    const meta = id ? this.metas.find((m) => normalizeWalletKey(m.id || m.key) === wanted) : this.metas[0]
     if (!meta) throw new Error('wallet not found')
     return meta
   }
@@ -2411,23 +3290,13 @@ class WalletService {
   }
 
   async joinForWallet (key, asset) {
-    if (!/^[0-9a-f]{64}$/i.test(key)) throw new Error('invalid wallet key')
+    key = normalizeWalletKey(key)
+    if (!/^[0-9a-f]{64}$/.test(key)) throw new Error('invalid wallet key')
     this.onProgress?.('join:start')
-    const dir = 'k-' + key.slice(0, 16)
-    let wallet = this.opened.get(key)
-    if (!wallet) {
-      wallet = await Wallet.open({
-        dir: path.join(this.root, dir),
-        key: b4a.from(key, 'hex'),
-        identity: this.identity,
-        name: 'Wallet',
-        setup: ({ store, base }) => this.attachStore(store, base),
-        onProgress: this.onProgress ? (step) => this.onProgress(step) : null
-      })
-      this.opened.set(key, wallet)
-      await this.attachReplication(wallet)
-    }
-    const writerKey = wallet.base.local.key.toString('hex')
+    await this.stateByKey(key, asset, 'Wallet')
+    const meta = this.metas.find((m) => normalizeWalletKey(m.key || m.id) === key)
+    if (!meta || !meta.writerKey) throw new Error('wallet writer key is not available')
+    const writerKey = meta.writerKey
     const account = this.identity.floID
     const pubKey = this.identity.pubKey
     const bindingSig = codec.signBinding(key, account, pubKey, writerKey, this.identity.privKey)
@@ -2438,9 +3307,22 @@ class WalletService {
   }
 
   async stateByKey (key, asset, name, writerKey, writerSecret) {
-    if (!/^[0-9a-f]{64}$/i.test(key)) throw new Error('invalid wallet key')
+    key = normalizeWalletKey(key)
+    if (!/^[0-9a-f]{64}$/.test(key)) throw new Error('invalid wallet key')
+    if (this.stateByKeyRunning.has(key)) return this.stateByKeyRunning.get(key)
+    const run = this._stateByKey(key, asset, name, writerKey, writerSecret)
+    this.stateByKeyRunning.set(key, run)
+    try {
+      return await run
+    } finally {
+      if (this.stateByKeyRunning.get(key) === run) this.stateByKeyRunning.delete(key)
+    }
+  }
+
+  async _stateByKey (key, asset, name, writerKey, writerSecret) {
     this.onProgress?.('state:start')
-    let meta = this.metas.find((m) => m.key === key)
+    this.metas = this._dedupeMetas()
+    let meta = this.metas.find((m) => normalizeWalletKey(m.key || m.id) === key)
     // An existing meta is authoritative. A late public/auto-join call must not
     // replace its directory or registered writer with a new random writer.
     const dir = meta && meta.dir
@@ -2451,27 +3333,34 @@ class WalletService {
     const openWriterKey = meta ? (meta.writerKey || '') : writerKey
     const openWriterSecret = meta ? (meta.writerSecret || '') : writerSecret
     let wallet = (meta && this.opened.get(meta.id)) || this.opened.get(key)
+    let createdMeta = false
     if (!wallet) {
-      if (meta) {
-        wallet = await this.openMeta(meta)
-      } else {
-        wallet = await Wallet.open({
-          dir: path.join(this.root, dir),
-          key: b4a.from(key, 'hex'),
-          identity: this.identity,
+      if (!meta) {
+        meta = {
+          id: key,
+          dir,
           name: name || 'Wallet',
-          setup: ({ store, base }) => this.attachStore(store, base),
-          onProgress: this.onProgress ? (step) => this.onProgress(step) : null,
-          keyPair: openWriterKey && openWriterSecret ? (() => {
-            const secretKey = b4a.from(openWriterSecret, 'hex')
-            const publicKey = secretKey.length === 64
-              ? secretKey.subarray(32, 64)
-              : b4a.from(openWriterKey, 'hex')
-            return { publicKey, secretKey }
-          })() : null
-        })
-        this.opened.set(key, wallet)
-        await this.attachReplication(wallet)
+          assetId: asset || '',
+          cap: '0',
+          decimals: 0,
+          key,
+          role: 'holder',
+          account: this.identity.floID,
+          approved: false,
+          writerKey: openWriterKey || '',
+          writerSecret: openWriterSecret || ''
+        }
+        this.metas.push(meta)
+        createdMeta = true
+      }
+      try {
+        wallet = await this.openMeta(meta)
+      } catch (err) {
+        if (createdMeta) {
+          this.metas = this.metas.filter((m) => m !== meta)
+          try { this.save() } catch {}
+        }
+        throw err
       }
     }
     this.onProgress?.('state:update')
@@ -2487,42 +3376,22 @@ class WalletService {
     try { members = await wallet.members() } catch {}
     this.onProgress?.('state:members')
     const localDecimals = await wallet.decimals().catch(() => 0)
-    const storedDecimals = meta && Number.isInteger(meta.decimals) ? meta.decimals : 0
+    const storedDecimals = Number.isInteger(meta.decimals) ? meta.decimals : 0
     const decimals = localDecimals > 0 ? localDecimals : storedDecimals
-    if (!meta) {
-      meta = {
-        id: key,
-        dir,
-        name: name || 'Wallet',
-        assetId: asset || '',
-        cap: '0',
-        decimals,
-        key,
-        role: 'holder',
-        account: this.identity.floID,
-        approved: false,
-        writerKey: writerKey || (wallet.base.local ? wallet.base.local.key.toString('hex') : ''),
-        writerSecret: writerSecret || (wallet.base.local && wallet.base.local.keyPair && wallet.base.local.keyPair.secretKey
-          ? b4a.toString(wallet.base.local.keyPair.secretKey, 'hex')
-          : '')
-      }
-      this.metas.push(meta)
-    } else {
-      if (asset && !meta.assetId) meta.assetId = asset
-      if (name) meta.name = name
-      if (meta.decimals !== decimals) meta.decimals = decimals
-      // Keep the directory and writer identity that the holder originally
-      // registered. Fill them only if they were never persisted.
-      if (!meta.dir) meta.dir = dir
-      if (!meta.writerKey) {
-        const local = wallet.base.local
-        if (local && local.key) meta.writerKey = local.key.toString('hex')
-      }
-      if (!meta.writerSecret) {
-        const local = wallet.base.local
-        if (local && local.keyPair && local.keyPair.secretKey) {
-          meta.writerSecret = b4a.toString(local.keyPair.secretKey, 'hex')
-        }
+    if (asset && !meta.assetId) meta.assetId = asset
+    if (name) meta.name = name
+    if (meta.decimals !== decimals) meta.decimals = decimals
+    // Keep the directory and writer identity that the holder originally
+    // registered. Fill them only if they were never persisted.
+    if (!meta.dir) meta.dir = dir
+    if (!meta.writerKey) {
+      const local = wallet.base.local
+      if (local && local.key) meta.writerKey = local.key.toString('hex')
+    }
+    if (!meta.writerSecret) {
+      const local = wallet.base.local
+      if (local && local.keyPair && local.keyPair.secretKey) {
+        meta.writerSecret = b4a.toString(local.keyPair.secretKey, 'hex')
       }
     }
     if (members.some((m) => m.account === this.identity.floID)) {
@@ -2552,6 +3421,13 @@ class WalletService {
     const history = useSnapshot ? snapshot.history : localHistory
     const visibleMembers = useSnapshot && snapshot.members.length ? snapshot.members : members
     this.onProgress?.('state:history-done')
+    audit('tokens-loaded', {
+      wallet: shortId(meta.key || key),
+      balance: String(balance).slice(0, 40),
+      supply: String(supply).slice(0, 40),
+      history: Array.isArray(history) ? history.length : 0,
+      snapshot: useSnapshot
+    })
     this.onProgress?.('state:returning')
     return {
       id: key,
@@ -2657,6 +3533,7 @@ class WalletService {
     }
     const txId = 'w-' + Date.now() + '-' + b4a.toString(crypto.randomBytes(3), 'hex')
     await this._withAppendRepair(meta, wallet, (w) => w.issue({ to: this.identity.floID, amount: String(amount), txId }))
+    audit('tokens-issued', { wallet: shortId(meta.key || meta.id), amount: String(amount), txId: shortId(txId) })
     this.publishBalanceIndex().catch(() => {})
     this.scheduleAdminBackup(id)
     return { id, pendingState: true }
@@ -2669,6 +3546,7 @@ class WalletService {
     const wallet = await this.openMeta(meta)
     const txId = 's-' + Date.now() + '-' + b4a.toString(crypto.randomBytes(3), 'hex')
     console.log(`[wallet] send-begin ${id.slice(0, 8)} amount=${amount} to=${String(to).slice(0, 8)}`)
+    audit('send-start', { wallet: shortId(meta.key || meta.id), amount: String(amount), to: shortId(to), txId: shortId(txId) })
     this.onProgress?.('send:transfer')
     this.inflightOps.set(id, (this.inflightOps.get(id) || 0) + 1)
     try {
@@ -2678,8 +3556,10 @@ class WalletService {
         txId,
         onProgress: this.onProgress ? (step) => this.onProgress(step) : null
       }))
+      audit('send-accepted', { wallet: shortId(meta.key || meta.id), amount: String(amount), to: shortId(to), txId: shortId(txId) })
     } catch (err) {
       console.log(`[wallet] send-fail ${id.slice(0, 8)} ${err && err.message ? err.message : err}`)
+      audit('send-rejected', { wallet: shortId(meta.key || meta.id), amount: String(amount), to: shortId(to), error: shortError(err) })
       throw err
     } finally {
       const n = (this.inflightOps.get(id) || 0) - 1
@@ -2688,6 +3568,7 @@ class WalletService {
       console.log(`[wallet] send-end ${id.slice(0, 8)}`)
     }
     this.onProgress?.('send:done')
+    audit('send-complete', { wallet: shortId(meta.key || meta.id), amount: String(amount), to: shortId(to) })
     if (this.isAdmin) {
       this.publishBalanceIndex().catch(() => {})
       this.scheduleAdminBackup(id)
@@ -2728,7 +3609,8 @@ class WalletService {
       if (short.exp < Math.floor(Date.now() / 1000)) {
         throw new Error('this invite has expired — ask the admin for a new link')
       }
-      if (!/^[0-9a-f]{64}$/i.test(short.k)) throw new Error('invalid wallet key')
+      short.k = normalizeWalletKey(short.k)
+      if (!/^[0-9a-f]{64}$/.test(short.k)) throw new Error('invalid wallet key')
       return this.joinShort(short)
     }
 
@@ -2742,10 +3624,11 @@ class WalletService {
     if (invite.admin !== ADMIN_FLO_ID || codec.floIDFor(invite.pubKey) !== invite.admin) {
       throw new Error('this invite was not issued by the RanchiMall admin')
     }
-    if (!/^[0-9a-f]{64}$/i.test(invite.k)) throw new Error('invalid wallet key')
+    invite.k = normalizeWalletKey(invite.k)
+    if (!/^[0-9a-f]{64}$/.test(invite.k)) throw new Error('invalid wallet key')
     this.unignore(invite.k)
 
-    const existing = this.metas.find((m) => m.key === invite.k)
+    const existing = this.metas.find((m) => normalizeWalletKey(m.key || m.id) === invite.k)
     if (existing) {
       return { wallet: await this.state(existing.id), requestCode: await this.joinRequest(existing) }
     }
@@ -2795,8 +3678,18 @@ class WalletService {
 
   async registerHolder ({ key, asset, writerKey, writerSecret }) {
     if (this.isAdmin) throw new Error('admin does not register as holder')
-    if (!/^[0-9a-f]{64}$/i.test(key)) throw new Error('invalid wallet key')
-    if (this.metas.find((m) => m.key === key)) return { ok: true }
+    key = normalizeWalletKey(key)
+    if (!/^[0-9a-f]{64}$/.test(key)) throw new Error('invalid wallet key')
+    const existing = this.metas.find((m) => normalizeWalletKey(m.key || m.id) === key)
+    if (existing) {
+      let changed = false
+      if (!existing.key) { existing.key = key; changed = true }
+      if (!existing.id) { existing.id = key; changed = true }
+      if (writerKey && !existing.writerKey) { existing.writerKey = String(writerKey).toLowerCase(); changed = true }
+      if (writerSecret && !existing.writerSecret) { existing.writerSecret = String(writerSecret); changed = true }
+      if (changed) this.save()
+      return { ok: true }
+    }
     const dir = 'w-' + b4a.toString(crypto.randomBytes(6), 'hex')
     this.metas.push({
       id: key,
@@ -2808,7 +3701,7 @@ class WalletService {
       role: 'holder',
       account: this.identity.floID,
       approved: false,
-      writerKey: String(writerKey || ''),
+      writerKey: String(writerKey || '').toLowerCase(),
       writerSecret: String(writerSecret || '')
     })
     this.save()
@@ -2816,18 +3709,24 @@ class WalletService {
   }
 
   async joinShort (invite) {
+    const inviteKey = normalizeWalletKey(invite && invite.k)
+    if (!/^[0-9a-f]{64}$/.test(inviteKey)) throw new Error('invalid wallet key')
+    invite = { ...invite, k: inviteKey }
     this.joinStep = 'existing'
     this.unignore(invite.k)
-    const existing = this.metas.find((m) => m.key === invite.k && m.writerKey)
+    const existing = this.metas.find((m) => normalizeWalletKey(m.key || m.id) === invite.k && m.writerKey)
     if (existing) {
       return { wallet: this.metaState(existing), requestCode: await this.joinRequest(existing) }
     }
 
-    this.metas = this.metas.filter((m) => m.key !== invite.k)
+    this.metas = this.metas.filter((m) => normalizeWalletKey(m.key || m.id) !== invite.k)
     this.joinStep = 'keypair'
     const dir = 'w-' + b4a.toString(crypto.randomBytes(6), 'hex')
     const keyPair = hcrypto.keyPair()
-    const writerKey = b4a.toString(keyPair.publicKey, 'hex')
+    const writerKey = Hypercore.key({
+      version: 1,
+      signers: [{ publicKey: keyPair.publicKey }]
+    }).toString('hex')
     const writerSecret = b4a.toString(keyPair.secretKey, 'hex')
     const meta = {
       id: invite.k,
@@ -2843,6 +3742,7 @@ class WalletService {
       writerSecret
     }
     this.metas.push(meta)
+    audit('join-request', { wallet: shortId(meta.key || meta.id), account: shortId(this.identity.floID) })
     this.joinStep = 'save'
     this.save()
     this.joinStep = 'request'
@@ -2867,7 +3767,8 @@ class WalletService {
     if (!codec.verifyBinding(join.k, join.a, join.p, join.w, join.s)) {
       throw new Error('invalid join request signature')
     }
-    const meta = this.metas.find((m) => m.key === join.k)
+    const walletKey = normalizeWalletKey(join.k)
+    const meta = this.metas.find((m) => normalizeWalletKey(m.key || m.id) === walletKey)
     if (!meta) throw new Error('this join request is for a different wallet')
     const wallet = await this.openMeta(meta)
     const requestedRole = options && options.role === 'allocator' ? 'allocator' : 'holder'
@@ -2882,11 +3783,18 @@ class WalletService {
       const existingWriter = await w.base.view.get('writers/' + join.w)
       const existingRole = existingAccount && existingAccount.value ? existingAccount.value.role : null
       if (existingWriter) {
-        if (requestedRole === 'allocator' && existingRole !== 'allocator' && existingRole !== 'issuer') {
+        if (existingWriter.value && existingWriter.value.account && existingWriter.value.account !== join.a) {
+          throw new Error('writer key is already bound to another account')
+        }
+        let finalRole = existingRole || 'holder'
+        if (requestedRole === 'allocator' && finalRole !== 'allocator' && finalRole !== 'issuer') {
           await w.setRole({ account: join.a, role: 'allocator', txId: 'r-' + txId })
+          finalRole = 'allocator'
         }
         this.approveStep = 'done'
-        return { ...meta, role: existingRole || 'holder', account: join.a }
+        audit('join-approved', { wallet: shortId(meta.key || meta.id), account: shortId(join.a), role: finalRole })
+        if (this.isAdmin) this.scheduleAdminBackup(meta.id)
+        return { ...meta, role: finalRole, account: join.a }
       }
       if (existingAccount) {
         this.approveStep = 'add-writer'
@@ -2897,12 +3805,15 @@ class WalletService {
           bindingSig: join.s,
           txId
         })
+        let finalRole = existingRole || requestedRole
         if (requestedRole === 'allocator' && existingRole !== 'allocator' && existingRole !== 'issuer') {
           await w.setRole({ account: join.a, role: 'allocator', txId: 'r-' + txId })
+          finalRole = 'allocator'
         }
         this.approveStep = 'done'
+        audit('join-approved', { wallet: shortId(meta.key || meta.id), account: shortId(join.a), role: finalRole })
         if (this.isAdmin) this.scheduleAdminBackup(meta.id)
-        return { ...meta, role: requestedRole, account: join.a }
+        return { ...meta, role: finalRole, account: join.a }
       }
       this.approveStep = 'add-member'
       await w.addMemberWithBinding({
@@ -2914,8 +3825,9 @@ class WalletService {
         role: requestedRole
       })
       this.approveStep = 'done'
+      audit('join-approved', { wallet: shortId(meta.key || meta.id), account: shortId(join.a), role: requestedRole })
       if (this.isAdmin) this.scheduleAdminBackup(meta.id)
-      return { ...meta, role: 'issuer', account: this.identity.floID }
+      return { ...meta, role: requestedRole, account: join.a }
     })
   }
 
@@ -2935,6 +3847,7 @@ class WalletService {
     if (target.value.role === role) return { id, account, role, unchanged: true }
     const txId = 'r-' + Date.now() + '-' + b4a.toString(crypto.randomBytes(3), 'hex')
     await this._withAppendRepair(meta, wallet, (w) => w.setRole({ account, role, txId }))
+    audit('member-role-changed', { wallet: shortId(meta.key || meta.id), account: shortId(account), role })
     if (this.isAdmin) this.scheduleAdminBackup(id)
     return { id, account, role }
   }
@@ -3015,6 +3928,7 @@ class WalletService {
     if (!bindingSig) throw new Error('binding signature is not stored for this writer')
     const txId = 'wr-' + Date.now().toString(36) + '-' + writerKey.slice(0, 8)
     await wallet.addWriter({ account: acct, pubKey: key, writerKey, bindingSig, txId })
+    this.scheduleAdminBackup(meta.id)
     return { ok: true }
   }
 
@@ -3098,6 +4012,8 @@ class WalletService {
             const binding = entry.value
             if (!writerKey || !binding || !binding.account || !binding.pubKey || !binding.bindingSig) continue
             try {
+              const accountEntry = await wallet.base.view.get('accounts/' + binding.account)
+              if (!accountEntry || !accountEntry.value || !accountEntry.value.active) continue
               const hasWriter = await wallet.base.view.get('writers/' + writerKey)
               if (hasWriter) continue
               const repairTxId = 'repair-writer-' + writerKey.slice(0, 16)
@@ -3130,7 +4046,7 @@ class WalletService {
             writerMap.get(account).push(writerKey)
           }
           for (const member of members) {
-            if (!member || member.account === this.identity.floID) continue
+            if (!member || !member.active || member.account === this.identity.floID) continue
             for (const writerKey of writerMap.get(member.account) || []) {
               try {
                 if (signedSet.has(writerKey)) continue
@@ -3374,6 +4290,20 @@ class WalletService {
       this._bgBackupTimer = null
     }
     this._bgBackupDirty.clear()
+    for (const [requestId, waiter] of this.backupWaiters) {
+      if (waiter && waiter.timer) clearTimeout(waiter.timer)
+      this._finishBackupWaiter(requestId, { ok: false, reason: 'closed' })
+    }
+    this.backupWaiters.clear()
+    const running = [this._bgBackupRunning, this.adminHandoffRunning].filter(Boolean)
+    if (running.length) {
+      try {
+        await Promise.race([
+          Promise.all(running.map((p) => Promise.resolve(p).catch(() => {}))),
+          new Promise((resolve) => setTimeout(resolve, 5000))
+        ])
+      } catch {}
+    }
     for (const swarm of this.swarms.values()) {
       try { await swarm.destroy() } catch {}
     }
@@ -3388,6 +4318,10 @@ class WalletService {
       try { await this.directorySwarm.destroy() } catch {}
       this.directorySwarm = null
     }
+    if (this.legacyDirectorySwarm) {
+      try { await this.legacyDirectorySwarm.destroy() } catch {}
+      this.legacyDirectorySwarm = null
+    }
     for (const wallet of this.opened.values()) {
       try { await wallet.close() } catch {}
     }
@@ -3399,6 +4333,14 @@ class WalletService {
     if (this.directoryStore) {
       try { await this.directoryStore.close() } catch {}
       this.directoryStore = null
+    }
+    if (this.legacyDirectoryStore) {
+      try { await this.legacyDirectoryStore.close() } catch {}
+      this.legacyDirectoryStore = null
+    }
+    if (this.writerKeyStore) {
+      try { await this.writerKeyStore.close() } catch {}
+      this.writerKeyStore = null
     }
     if (this.dht && this._ownsDht) {
       try { await this.dht.destroy() } catch {}

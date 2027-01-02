@@ -12,6 +12,7 @@
 const path = require('bare-path')
 const fs = require('bare-fs')
 const DHT = require('hyperdht')
+const Hypercore = require('hypercore')
 const hcrypto = require('hypercore-crypto')
 const b4a = require('b4a')
 const crypto = require('bare-crypto')
@@ -21,6 +22,7 @@ const { sessionStatement, isPubKey } = require('./identity')
 const { loadFloCrypto } = require('./flo-lib-bare')
 const { WalletService, ADMIN_FLO_ID } = require('./wallet-service')
 const codec = require('../ledger/codec')
+const { audit, shortId, shortError } = require('./audit')
 
 const DATA_ROOT = Bare.argv[0] || '.'
 const floCrypto = loadFloCrypto()
@@ -45,6 +47,8 @@ const session = {
 }
 
 let walletService = null
+let walletServiceGen = 0
+let resettingWalletService = null
 
 let recordOrder = Date.now() * 1000
 let recordOrderCounter = 0
@@ -159,10 +163,27 @@ function incomingForUs(box) {
 
 async function createEngine(floID, pubKey) {
   const engine = new P2PEngine({ floID, pubKey, dataDir: dataDirFor(floID) })
+  let lastEnginePeerCount = null
+  let lastDhtOnline = null
+  let lastDhtFirewalled = null
 
   engine.on('log', ({ event, ...rest }) => {
     const detail = Object.keys(rest).length ? JSON.stringify(rest) : ''
     log(`${floID.slice(0, 8)}… ${event} ${detail}`)
+    if (event === 'online') audit('engine-online', { floID: shortId(floID), ...rest })
+    else if (event === 'peer-verified' && rest.floID) audit('peer-connected', { floID: shortId(rest.floID) })
+    else if (event === 'peer-disconnected' && rest.floID) audit('peer-disconnected', { floID: shortId(rest.floID) })
+    if (['net-status', 'dht-init', 'dht-network-change', 'dht-network-update'].includes(event)) {
+      if (rest.enginePeers !== undefined && rest.enginePeers !== lastEnginePeerCount) {
+        lastEnginePeerCount = rest.enginePeers
+        audit('engine-peers', { count: rest.enginePeers, swarmConnections: rest.swarmConnections })
+      }
+      if (rest.dhtOnline !== lastDhtOnline || rest.dhtFirewalled !== lastDhtFirewalled) {
+        lastDhtOnline = rest.dhtOnline
+        lastDhtFirewalled = rest.dhtFirewalled
+        audit('dht-status', { online: !!rest.dhtOnline, firewalled: !!rest.dhtFirewalled, nodes: rest.dhtNodes })
+      }
+    }
   })
 
   engine.on('record', (r) => {
@@ -179,7 +200,10 @@ async function createEngine(floID, pubKey) {
       try {
         const payload = JSON.parse(inner.payload.slice('__WALLET_CTRL__:'.length))
         if (r.from !== session.floID) {
-          handleWalletControl(r.from, payload).catch((err) => log('wallet control failed', err.message))
+          handleWalletControl(r.from, payload).catch((err) => {
+            log('wallet control failed', err.message)
+            audit('control-failed', { from: shortId(r.from), op: String(payload && payload.op || ''), error: shortError(err) })
+          })
         }
       } catch {}
     }
@@ -232,15 +256,25 @@ function ready() {
 }
 
 async function resetWalletService () {
+  stopWalletSync()
   walletJoinRetries.clear()
   walletJoinResponseAt.clear()
   walletPendingSends.clear()
   walletOutboxOwner = null
   walletDirectoryRequested.clear()
+  walletServiceGen += 1
   const current = walletService
   walletService = null
-  if (current) {
-    try { await current.close() } catch {}
+  const closing = (async () => {
+    if (current) {
+      try { await current.close() } catch {}
+    }
+  })()
+  resettingWalletService = closing
+  try {
+    await closing
+  } finally {
+    if (resettingWalletService === closing) resettingWalletService = null
   }
 }
 
@@ -254,8 +288,17 @@ async function walletForSession ({ background = false } = {}) {
     ready()
   }
   if (!session.privateKey) throw new Error('wallet key not registered')
+  if (resettingWalletService) {
+    try { await resettingWalletService } catch {}
+  }
+  const gen = walletServiceGen
+  if (walletService && walletService.identity && session.floID &&
+      walletService.identity.floID !== session.floID) {
+    throw new Error('wallet service identity mismatch')
+  }
   ensureWalletOutboxLoaded()
   if (!walletService) {
+    if (!session.floID) throw new Error('no active identity')
     const safeId = session.floID.replace(/[^A-Za-z0-9._-]/g, '_')
     walletService = new WalletService({
       root: path.join(DATA_ROOT, 'wallet-data', safeId),
@@ -265,14 +308,23 @@ async function walletForSession ({ background = false } = {}) {
         pubKey: floCrypto.getPubKeyHex(session.privateKey),
         privKey: session.privateKey
       },
+      sendControl: (to, payload) => sendWalletControl(to, payload),
+      onlinePeerIds: () => session.engine && session.engine.peers ? [...session.engine.peers.keys()] : [],
       onProgress: (step) => {
         console.log('[wallet] progress ' + step)
         send({ op: 'wallet-progress', step })
       }
     })
   }
-  await walletService.ready()
-  return walletService
+  const svc = walletService
+  await svc.ready()
+  if (svc !== walletService || gen !== walletServiceGen) {
+    throw new Error('wallet service reset')
+  }
+  if (svc.identity && session.floID && svc.identity.floID !== session.floID) {
+    throw new Error('wallet service account changed')
+  }
+  return svc
 }
 
 async function sendWalletControl (to, payload) {
@@ -286,8 +338,10 @@ async function sendWalletControl (to, payload) {
   try {
     await session.engine.send(to, { plain: inner }, { clientId: inner.id })
     console.log(`[wallet] control-sent op=${payload.op} to=${String(to).slice(0, 8)} peerConnected=${!!(session.engine.peers && session.engine.peers.has(to))}`)
+    audit('control-sent', { op: payload.op, to: shortId(to) })
   } catch (err) {
     console.log(`[wallet] control-send-failed op=${payload.op} to=${String(to).slice(0, 8)} ${err.message}`)
+    audit('control-send-failed', { op: payload.op, to: shortId(to), error: shortError(err) })
     throw err
   }
 }
@@ -295,7 +349,28 @@ async function sendWalletControl (to, payload) {
 async function handleWalletControl (from, payload) {
   if (!payload || typeof payload.op !== 'string') return
   console.log(`[wallet] control-recv op=${payload.op} from=${String(from).slice(0, 8)} authorized=${session.authorized}`)
+  audit('control-received', { op: payload.op, from: shortId(from) })
   const wallets = await walletForSession({ background: true })
+  if (payload.op === 'backup-check') {
+    if (from !== ADMIN_FLO_ID) {
+      audit('admin-backup-check-rejected', { peer: shortId(from), reason: 'not-admin' })
+      return
+    }
+    const receipt = await wallets.handleBackupCheck(from, payload)
+    if (receipt) {
+      try {
+        await sendWalletControl(from, receipt)
+      } catch (err) {
+        audit('admin-backup-check-received', { failed: true, error: shortError(err) })
+      }
+    }
+    return
+  }
+  if (payload.op === 'backup-receipt') {
+    const accepted = wallets.handleBackupReceipt(from, payload)
+    if (accepted) send({ op: 'wallet-event', kind: 'backup' })
+    return
+  }
   if (Array.isArray(payload.directory)) {
     try { await wallets.seedDirectoryEntries(payload.directory) } catch {}
   }
@@ -347,6 +422,7 @@ function queueWalletJoinRetry (wallet, to) {
     walletId: wallet.id,
     walletKey: wallet.key,
     assetId: wallet.assetId || '',
+    decimals: Number.isInteger(wallet.decimals) ? wallet.decimals : 0,
     name: wallet.name || 'Wallet',
     to,
     attempts: existing ? existing.attempts || 0 : 0,
@@ -459,14 +535,19 @@ async function startHolderAddRequest (wallets, meta, to) {
   let directory = []
   try { directory = await wallets.exportDirectoryEntries() } catch {}
   try {
-    await sendWalletControl(to, {
+    const payload = {
       op: 'add-request',
       walletKey: meta.key,
       assetId: meta.assetId,
       decimals: Number.isInteger(meta.decimals) ? meta.decimals : 0,
       name: meta.name,
+      role: 'holder',
+      to,
       directory
-    })
+    }
+    let proof = null
+    try { proof = await wallets.signAddRequest(payload) } catch {}
+    await sendWalletControl(to, { ...payload, proof })
   } catch (err) {
     console.log(`[wallet] add-holder request failed ${String(to).slice(0, 8)} ${err && err.message ? err.message : err}`)
   }
@@ -491,6 +572,7 @@ async function processPendingWalletSends () {
 
     let wallets
     try { wallets = await walletForSession({ background: true }) } catch { return }
+    if (wallets.adminHandoffRunning || wallets._bgBackupClosing) return
     for (const [key, entry] of [...walletPendingSends]) {
       if (entry.status !== 'pending') continue
       let members = []
@@ -534,6 +616,7 @@ async function retryWalletJoins (peerID = null) {
       if (entry.lastAttempt && now - entry.lastAttempt < (peerID ? 30000 : 2000)) continue
       let wallets
       try { wallets = await walletForSession({ background: true }) } catch { continue }
+      if (wallets.adminHandoffRunning || wallets._bgBackupClosing) continue
       let members
       try { members = await wallets.members(entry.walletId) } catch { continue }
       if ((members || []).some((m) => m.account === entry.to)) {
@@ -549,12 +632,18 @@ async function retryWalletJoins (peerID = null) {
       // exponential backoff: 20s, 40s, 80s ... capped at 5 min
       entry.nextAt = now + Math.min(20000 * 2 ** (entry.attempts - 1), 5 * 60 * 1000)
       try {
-        await sendWalletControl(entry.to, {
+        const payload = {
           op: 'add-request',
           walletKey: entry.walletKey,
           assetId: entry.assetId,
-          name: entry.name
-        })
+          decimals: Number.isInteger(entry.decimals) ? entry.decimals : 0,
+          name: entry.name,
+          role: 'holder',
+          to: entry.to
+        }
+        let proof = null
+        try { proof = await wallets.signAddRequest(payload) } catch {}
+        await sendWalletControl(entry.to, { ...payload, proof })
       } catch {}
     }
   } finally {
@@ -563,7 +652,7 @@ async function retryWalletJoins (peerID = null) {
 }
 
 function prewarmWallet () {
-  walletForSession()
+  walletForSession({ background: true })
     .then((wallets) => wallets.prewarmAll())
     .catch(() => {})
 }
@@ -572,6 +661,7 @@ let walletSyncTimer = null
 let walletPendingTimer = null
 let walletAutoJoinTimer = null
 let walletAutoJoining = false
+let walletSyncBusy = false
 const walletJoinRetries = new Map()
 const walletPendingSends = new Map()
 const walletDirectoryRequested = new Set()
@@ -581,6 +671,17 @@ let walletJoinRetryTimer = null
 let walletJoinRetryBusy = false
 let walletSyncRuns = 0
 let walletSyncErrors = 0
+
+function stopWalletSync () {
+  for (const timer of [walletPendingTimer, walletAutoJoinTimer, walletJoinRetryTimer, walletSyncTimer]) {
+    if (timer) clearInterval(timer)
+  }
+  walletPendingTimer = null
+  walletAutoJoinTimer = null
+  walletJoinRetryTimer = null
+  walletSyncTimer = null
+  walletSyncBusy = false
+}
 
 async function requestWalletDirectorySeed (peerID) {
   if (!peerID || walletDirectoryRequested.has(peerID)) return
@@ -620,9 +721,11 @@ function startWalletSync () {
   if (walletSyncTimer) return
   walletSyncTimer = setInterval(() => {
     if (!session.privateKey || !session.engine) return
+    if (walletSyncBusy) return
+    walletSyncBusy = true
     walletSyncRuns += 1
     console.log('[wallet] sync-tick ' + walletSyncRuns)
-    walletForSession()
+    walletForSession({ background: true })
       .then(async (wallets) => {
         try {
           const dht = wallets.dht
@@ -645,7 +748,9 @@ function startWalletSync () {
           if (session.floID === ADMIN_FLO_ID) {
             try { await wallets.publishBalanceIndex() } catch {}
           }
-          try { await wallets.promoteIndexers() } catch {}
+          if (!wallets.adminHandoffRunning && !wallets._bgBackupClosing) {
+            try { await wallets.promoteIndexers() } catch {}
+          }
         }
         if (wallets.directoryCore && wallets.directoryCore.length === 0 && session.engine && session.engine.peers) {
           for (const peerID of session.engine.peers.keys()) {
@@ -654,8 +759,14 @@ function startWalletSync () {
         }
         return changed
       })
-      .then((changed) => { if (changed) send({ op: 'wallet-event', kind: 'sync' }) })
-      .catch(() => {})
+      .then((changed) => {
+        if (changed) {
+          audit('sync-complete', { floID: shortId(session.floID) })
+          send({ op: 'wallet-event', kind: 'sync' })
+        }
+      })
+      .catch((err) => { audit('sync-failed', { error: shortError(err) }) })
+      .finally(() => { walletSyncBusy = false })
   }, 10000)
 }
 
@@ -670,7 +781,7 @@ async function runWalletAutoJoin (onlyPeer = null) {
   if (!session.privateKey || !session.engine || session.floID === ADMIN_FLO_ID || walletAutoJoining) return
   walletAutoJoining = true
   try {
-    const wallets = await walletForSession()
+    const wallets = await walletForSession({ background: true })
     const result = await wallets.autoJoinRequests()
     if (result.changed) send({ op: 'wallet-event', kind: 'discover' })
     for (const request of result.requests) {
@@ -696,6 +807,8 @@ async function runWalletAutoJoin (onlyPeer = null) {
 }
 
 function walletRequest (msg, op, payload, error) {
+  if (msg && msg.__walletTimedOut) return
+  if (error) audit('wallet-rpc-failed', { op: msg && msg.op ? msg.op : 'wallet', error: shortError(error) })
   send({
     op: error ? 'wallet-error' : op,
     requestId: msg.requestId || null,
@@ -741,27 +854,43 @@ async function handle(msg) {
   }
 
   if (msg.op === 'disconnect' || msg.op === 'logout') {
-    if (msg.op === 'logout' && walletService && walletService.isAdmin && !session.adminHandoffDone) {
+    if (msg.op === 'logout') audit('logout-start', { floID: shortId(session.floID) })
+    if (session.floID === ADMIN_FLO_ID) {
       try {
-        await Promise.race([
-          walletService.handoffAdminWallets(),
-          new Promise((resolve) => setTimeout(() => resolve(null), 120000))
+        const wallets = await walletForSession({ background: true })
+        const handoff = await Promise.race([
+          wallets.handoffAdminWallets(),
+          new Promise((resolve) => setTimeout(() => resolve(null), 180000))
         ])
+        if (handoff && handoff.ok) {
+          audit('logout-handoff-ok', { floID: shortId(session.floID) })
+        } else {
+          audit('logout-blocked', { floID: shortId(session.floID), reason: 'handoff-required' })
+          send({ op: 'logout-blocked', reason: 'handoff-required' })
+          return
+        }
       } catch (err) {
         log('admin wallet backup failed', err && err.message ? err.message : String(err))
+        audit('logout-blocked', { floID: shortId(session.floID), error: shortError(err) })
+        send({ op: 'logout-blocked', reason: shortError(err) })
+        return
       }
     }
     session.adminHandoffDone = 0
-    await resetWalletService()
     session.floID = null
     session.engine = null
     session.nonce = null
     session.authorized = false
     session.privateKey = null
     session.groupKeys = {}
+    await resetWalletService()
     // Sign-out is also a stop: a signed-out account must not keep replicating
     // (and holding a registered key) in the background.
     if (msg.op === 'logout') await stopOtherEngines(null)
+    if (msg.op === 'logout') {
+      audit('logout-complete')
+      send({ op: 'logout-done' })
+    }
     return
   }
 
@@ -795,6 +924,7 @@ async function handle(msg) {
       }
       if (session.floID) {
         await resetWalletService()
+        session.adminHandoffDone = 0
         session.floID = null
         session.engine = null
         session.nonce = null
@@ -842,7 +972,13 @@ async function handle(msg) {
       prewarmWallet()
       startWalletSync()
 
-      send({ op: 'ready', floID: session.floID, coreKey: session.engine.coreKey })
+      audit('bridge-authorize-ok', { floID: shortId(session.floID), admin: session.floID === ADMIN_FLO_ID })
+      send({
+        op: 'ready',
+        floID: session.floID,
+        admin: session.floID === ADMIN_FLO_ID,
+        coreKey: session.engine.coreKey
+      })
       return
     }
 
@@ -881,6 +1017,7 @@ async function handle(msg) {
         await engine.bind(sig)
       }
 
+      session.adminHandoffDone = 0
       session.floID = floID
       session.engine = engine
       session.nonce = null
@@ -901,7 +1038,8 @@ async function handle(msg) {
         }
       }
 
-      send({ op: 'session-restored', floID })
+      send({ op: 'session-restored', floID, admin: floID === ADMIN_FLO_ID })
+      audit('session-restore-ok', { floID: shortId(floID), admin: floID === ADMIN_FLO_ID })
       return
     }
 
@@ -1182,10 +1320,23 @@ async function handle(msg) {
     case 'wallet-new-writer': {
       try {
         const kp = hcrypto.keyPair()
+        const writerKey = Hypercore.key({
+          version: 1,
+          signers: [{ publicKey: kp.publicKey }]
+        }).toString('hex')
         walletRequest(msg, 'wallet-new-writer', {
-          writerKey: b4a.toString(kp.publicKey, 'hex'),
-          writerSecret: b4a.toString(kp.secretKey, 'hex')
+          writerKey,
+          writerSecret: b4a.toString(kp.secretKey, 'hex'),
+          writerPublicKey: b4a.toString(kp.publicKey, 'hex')
         })
+      } catch (err) { walletRequest(msg, null, null, err.message) }
+      return
+    }
+
+    case 'wallet-sign-add-request': {
+      try {
+        const wallets = await walletForSession()
+        walletRequest(msg, 'wallet-sign-add-request', { proof: await wallets.signAddRequest(msg) })
       } catch (err) { walletRequest(msg, null, null, err.message) }
       return
     }
@@ -1199,8 +1350,15 @@ async function handle(msg) {
         }
         const handoff = await wallets.handoffAdminWallets()
         if (handoff.ok) session.adminHandoffDone = Date.now()
+        audit(handoff.ok ? 'admin-handoff-verified' : 'admin-handoff-blocked', {
+          published: handoff.published || 0,
+          missing: handoff.missing || 0,
+          pending: handoff.pending || 0,
+          failed: handoff.failed || 0
+        })
         walletRequest(msg, 'wallet-admin-handoff', { handoff })
       } catch (err) {
+        audit('admin-handoff-blocked', { error: shortError(err) })
         walletRequest(msg, null, null, err.message)
       }
       return
@@ -1208,27 +1366,14 @@ async function handle(msg) {
 
     case 'wallet-register-holder': {
       try {
-        const safeId = session.floID.replace(/[^A-Za-z0-9._-]/g, '_')
-        const root = path.join(DATA_ROOT, 'wallet-data', safeId)
-        fs.mkdirSync(root, { recursive: true })
-        const metaFile = path.join(root, 'wallets.json')
-        let metas = []
-        try { metas = JSON.parse(fs.readFileSync(metaFile, 'utf8')) } catch {}
-        if (!metas.find((m) => m.key === msg.key)) {
-          metas.push({
-            id: msg.key,
-            dir: 'w-' + Date.now().toString(16) + Math.random().toString(16).slice(2, 8),
-            name: 'Wallet',
-            assetId: String(msg.asset || ''),
-            cap: '0',
-            key: msg.key,
-            role: 'holder',
-            approved: false,
-            writerKey: String(msg.writerKey || '')
-          })
-          fs.writeFileSync(metaFile, JSON.stringify(metas, null, 2))
-        }
-        walletRequest(msg, 'wallet-register-holder', { ok: true })
+        const wallets = await walletForSession()
+        const result = await wallets.registerHolder({
+          key: msg.key,
+          asset: msg.asset,
+          writerKey: msg.writerKey,
+          writerSecret: msg.writerSecret
+        })
+        walletRequest(msg, 'wallet-register-holder', result)
       } catch (err) { walletRequest(msg, null, null, err.message) }
       return
     }
@@ -1345,38 +1490,113 @@ async function handle(msg) {
 }
 
 let queue = Promise.resolve()
-let walletQueue = Promise.resolve()
+const walletQueues = new Map()
+let walletHandoffGate = null
 
 // Wallet reads and invite generation must not sit behind a slow wallet open.
-// Wallet mutations are serialized separately from the messaging queue.
+// Wallet mutations are serialized per wallet separately from the messaging queue.
 const WALLET_MUTATIONS = new Set([
-  'wallet-create', 'wallet-issue', 'wallet-send', 'wallet-approve', 'wallet-join'
+  'wallet-create', 'wallet-issue', 'wallet-send', 'wallet-approve', 'wallet-join',
+  'wallet-join-for', 'wallet-state-key', 'wallet-add-writer', 'wallet-note-add-role',
+  'wallet-set-role', 'wallet-repair', 'wallet-delete', 'wallet-reset',
+  'wallet-reconnect', 'wallet-promote-indexers', 'wallet-admin-handoff',
+  'wallet-register-holder'
 ])
+
+function walletMutationKey(msg, op) {
+  if (msg && typeof msg.walletId === 'string' && msg.walletId) return msg.walletId
+  if (msg && typeof msg.key === 'string' && msg.key) return msg.key
+  if (msg && typeof msg.code === 'string' && msg.code) return msg.code
+  if (msg && typeof msg.account === 'string' && msg.account) return msg.account
+  return op
+}
+
+function enqueueWalletMutation(msg, op, fail) {
+  const key = walletMutationKey(msg, op)
+  let state = walletQueues.get(key)
+  if (!state) {
+    state = { tail: Promise.resolve(), pending: 0 }
+    walletQueues.set(key, state)
+  }
+  const waitForHandoff = op !== 'wallet-admin-handoff' && walletHandoffGate
+  let releaseHandoff = null
+  let handoffGate = null
+  let handoffWait = null
+  if (op === 'wallet-admin-handoff') {
+    const waits = []
+    for (const [otherKey, other] of walletQueues) {
+      if (otherKey !== key) waits.push(other.tail.catch(() => {}))
+    }
+    handoffWait = Promise.all(waits)
+    handoffGate = new Promise((resolve) => { releaseHandoff = resolve })
+    walletHandoffGate = handoffGate
+  }
+  state.pending += 1
+  const prev = state.tail
+  const task = (async () => {
+    await prev.catch(() => {})
+    if (waitForHandoff) await waitForHandoff.catch(() => {})
+    if (handoffWait) await handoffWait
+    console.log('[wallet] op-start ' + op)
+    let timedOut = false
+    let timer = null
+    let error = null
+    const work = (async () => {
+      try {
+        await handle(msg)
+        console.log('[wallet] op-done ' + op)
+      } catch (err) {
+        error = err
+        console.log('[wallet] op-fail ' + op + ' ' + (err && err.message ? err.message : err))
+      }
+    })()
+    const watchdogMs = op === 'wallet-admin-handoff' ? 240000 : 60000
+    const watchdog = new Promise((resolve) => {
+      timer = setTimeout(() => {
+        timedOut = true
+        if (msg && typeof msg === 'object') msg.__walletTimedOut = true
+        const step = walletService ? (walletService.approveStep !== 'idle' ? walletService.approveStep : walletService.joinStep) : 'no-service'
+        fail(new Error('server wallet op timed out [' + step + ']'))
+        resolve()
+      }, watchdogMs)
+    })
+    await Promise.race([work, watchdog])
+    if (timer) {
+      clearTimeout(timer)
+      timer = null
+    }
+    await work
+    if (!timedOut && error) fail(error)
+    if (releaseHandoff) {
+      releaseHandoff()
+      if (walletHandoffGate === handoffGate) walletHandoffGate = null
+    }
+  })().catch((err) => {
+    if (releaseHandoff) {
+      releaseHandoff()
+      if (walletHandoffGate === handoffGate) walletHandoffGate = null
+    }
+    throw err
+  })
+  state.tail = task.finally(() => {
+    state.pending -= 1
+    if (state.pending === 0 && walletQueues.get(key) === state) walletQueues.delete(key)
+  })
+  state.tail.catch(() => {})
+}
 
 function enqueue(msg) {
   const op = msg && msg.op
   if (typeof op === 'string' && op.startsWith('wallet-')) {
     const fail = (err) => {
       log('wallet op failed', op, err.message)
+      audit('wallet-op-failed', { op, error: shortError(err) })
       if (msg && msg.requestId) {
         send({ op: 'wallet-error', requestId: msg.requestId, error: err.message })
       }
     }
     if (WALLET_MUTATIONS.has(op)) {
-      console.log('[wallet] op-start ' + op)
-      const watchdog = new Promise((_, reject) => {
-        setTimeout(() => {
-          const step = walletService ? (walletService.approveStep !== 'idle' ? walletService.approveStep : walletService.joinStep) : 'no-service'
-          reject(new Error('server wallet op timed out [' + step + ']'))
-        }, 60000)
-      })
-      walletQueue = Promise.race([walletQueue.then(() => handle(msg)), watchdog])
-        .then((result) => { console.log('[wallet] op-done ' + op); return result })
-        .catch((err) => {
-          console.log('[wallet] op-fail ' + op + ' ' + (err && err.message ? err.message : err))
-          fail(err)
-          walletQueue = Promise.resolve()
-        })
+      enqueueWalletMutation(msg, op, fail)
     } else {
       handle(msg).catch(fail)
     }
@@ -1387,6 +1607,8 @@ function enqueue(msg) {
     .then(() => handle(msg))
     .catch((err) => {
       log('op failed', msg && msg.op, err.message)
+      if (msg && msg.op === 'authorize') audit('bridge-authorize-failed', { error: shortError(err) })
+      else audit('op-failed', { op: msg && msg.op ? msg.op : '', error: shortError(err) })
       send({ op: 'error', message: err.message, clientId: msg && msg.clientId })
     })
 }

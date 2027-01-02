@@ -22,12 +22,15 @@ const verified = new Map()
 
 function verifyCached (message, signature, publicKey) {
   const key = JSON.stringify([message, signature, publicKey])
-  let result = verified.get(key)
-  if (result === undefined) {
-    result = getBackend().flo.verifySign(message, signature, publicKey)
-    if (verified.size >= VERIFY_CACHE_MAX) verified.delete(verified.keys().next().value)
-    verified.set(key, result)
+  if (verified.has(key)) {
+    const cached = verified.get(key)
+    verified.delete(key)
+    verified.set(key, cached)
+    return cached
   }
+  const result = getBackend().flo.verifySign(message, signature, publicKey)
+  if (verified.size >= VERIFY_CACHE_MAX) verified.delete(verified.keys().next().value)
+  verified.set(key, result)
   return result
 }
 
@@ -40,14 +43,16 @@ const DOMAIN = 'ranchimall-ledger-v1'
 const BIND_DOMAIN = 'ranchimall-ledger-bind-v1'
 
 function canonical (value) {
+  if (value === undefined) return 'null'
   if (value === null || typeof value !== 'object') return JSON.stringify(value)
-  if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']'
+  if (Array.isArray(value)) return '[' + value.map((entry) => canonical(entry)).join(',') + ']'
 
-  const keys = Object.keys(value).sort()
+  const keys = Object.keys(value).filter((key) => value[key] !== undefined).sort()
   return '{' + keys.map((key) => JSON.stringify(key) + ':' + canonical(value[key])).join(',') + '}'
 }
 
 function bodyOf (op) {
+  if (!op || typeof op !== 'object' || Array.isArray(op)) throw new Error('invalid operation')
   const { sig, ...body } = op
   return body
 }
@@ -64,7 +69,7 @@ function signOperation (op, privateKey) {
 
 /** Verify an operation against the account's compressed FLO public key. */
 function verifyOperation (op, publicKey) {
-  if (!op || typeof op.sig !== 'string' || typeof publicKey !== 'string') return false
+  if (!op || typeof op.sig !== 'string' || !isValidSignatureHex(op.sig) || !isPubKey(publicKey)) return false
   try {
     return verifyCached(signedEnvelope(bodyOf(op)), op.sig, publicKey)
   } catch {
@@ -77,6 +82,7 @@ function verifyOperation (op, publicKey) {
  * itself and the signature; those cannot change the meaning of an operation.
  */
 function computeOpId (op) {
+  if (!op || typeof op !== 'object' || Array.isArray(op)) throw new Error('invalid operation')
   const body = bodyOf(op)
   delete body.opId
   delete body.txId
@@ -99,7 +105,7 @@ function signBinding (ledgerKey, account, publicKey, writerKey, privateKey) {
 }
 
 function verifyBinding (ledgerKey, account, publicKey, writerKey, signature) {
-  if (typeof signature !== 'string') return false
+  if (typeof signature !== 'string' || !isValidSignatureHex(signature) || !isPubKey(publicKey)) return false
   try {
     return verifyCached(
       bindingStatement(ledgerKey, account, publicKey, writerKey),
@@ -115,16 +121,68 @@ function newIdentity () {
   return getBackend().flo.generateNewID()
 }
 
+function isPubKey (value) {
+  return typeof value === 'string' && /^0[23][0-9a-fA-F]{64}$/.test(value)
+}
+
+function isValidSignatureHex (value) {
+  if (typeof value !== 'string' || !/^[0-9a-f]+$/i.test(value) || value.length % 2 !== 0) return false
+  const bytes = []
+  for (let i = 0; i < value.length; i += 2) bytes.push(parseInt(value.slice(i, i + 2), 16))
+  let offset = 0
+  const readLength = () => {
+    if (offset >= bytes.length) return -1
+    const first = bytes[offset++]
+    if (first < 0x80) return first
+    const count = first & 0x7f
+    if (count < 1 || count > 2 || offset + count > bytes.length) return -1
+    let length = 0
+    for (let i = 0; i < count; i += 1) length = (length * 256) + bytes[offset++]
+    return length
+  }
+  const readInteger = () => {
+    if (offset >= bytes.length || bytes[offset++] !== 0x02) return false
+    const length = readLength()
+    if (length <= 0 || offset + length > bytes.length) return false
+    offset += length
+    return true
+  }
+  if (bytes.length < 8 || bytes[offset++] !== 0x30) return false
+  const totalLength = readLength()
+  if (totalLength < 0 || offset + totalLength !== bytes.length) return false
+  if (!readInteger()) return false
+  if (!readInteger()) return false
+  return offset === bytes.length
+}
+
 function floIDFor (publicKey) {
-  return getBackend().flo.getFloID(publicKey)
+  if (!isPubKey(publicKey)) return null
+  try {
+    const id = getBackend().flo.getFloID(publicKey)
+    return typeof id === 'string' && id ? id : null
+  } catch {
+    return null
+  }
 }
 
 function isHexKey (value) {
-  return typeof value === 'string' && /^[0-9a-f]{64}$/i.test(value)
+  return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
 }
 
 function isAmount (value) {
-  return typeof value === 'string' && /^[1-9][0-9]*$/.test(value)
+  if (typeof value !== 'string' || !/^[1-9][0-9]*$/.test(value)) return false
+  return value.length <= 100
+}
+
+function isFloID (value) {
+  if (typeof value !== 'string' || !value) return false
+  try {
+    const flo = getBackend().flo
+    if (typeof flo.validateFloID === 'function') return !!flo.validateFloID(value)
+    return /^F[1-9A-HJ-NP-Za-km-z]{25,45}$/.test(value)
+  } catch {
+    return false
+  }
 }
 
 function sha256 (buffer) {
@@ -147,5 +205,8 @@ module.exports = {
   newIdentity,
   floIDFor,
   isHexKey,
-  isAmount
+  isAmount,
+  isPubKey,
+  isFloID,
+  isValidSignatureHex
 }

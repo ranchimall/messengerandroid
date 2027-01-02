@@ -213,18 +213,18 @@
     } catch { return null }
   }
 
-  function cacheKey (id) { return 'ranchimall-wallet-state-' + id }
+  function walletCacheKey (id) { return 'ranchimall-wallet-state-' + id }
 
   function readWalletCache (id) {
     try {
-      const raw = localStorage.getItem(cacheKey(id))
+      const raw = localStorage.getItem(walletCacheKey(id))
       return raw ? JSON.parse(raw) : null
     } catch { return null }
   }
 
   function writeWalletCache (st) {
     if (!st || !st.id) return
-    try { localStorage.setItem(cacheKey(st.id), JSON.stringify({ ...st, _at: Date.now() })) } catch {}
+    try { localStorage.setItem(walletCacheKey(st.id), JSON.stringify({ ...st, _at: Date.now() })) } catch {}
   }
 
   function rememberWallet (st) {
@@ -242,7 +242,14 @@
   }
 
   function money (n) {
-    return Number(n || 0).toLocaleString()
+    const raw = String(n === undefined || n === null ? 0 : n).trim()
+    if (!/^-?\d+$/.test(raw)) {
+      const num = Number(n || 0)
+      return Number.isFinite(num) ? num.toLocaleString() : '0'
+    }
+    const negative = raw.startsWith('-')
+    const digits = negative ? raw.slice(1) : raw
+    return (negative ? '-' : '') + digits.replace(/\B(?=(\d{3})+(?!\d))/g, ',')
   }
 
   function decimalsOf (w) {
@@ -795,8 +802,12 @@
   }
 
   function makeV2Code (keyHex, asset, exp) {
+    if (typeof keyHex !== 'string' || !/^[0-9a-f]{64}$/i.test(keyHex)) throw new Error('invalid invite key')
     const key = hexToBytes(keyHex)
     const assetBytes = new TextEncoder().encode(asset || '')
+    if (assetBytes.length > 255) throw new Error('asset id too long')
+    exp = Number(exp)
+    if (!Number.isInteger(exp) || exp < 0 || exp > 0xffffffff) throw new Error('invalid invite expiry')
     const bytes = new Uint8Array(32 + 4 + 1 + assetBytes.length)
     bytes.set(key, 0)
     bytes[32] = (exp >>> 24) & 255
@@ -1186,6 +1197,7 @@
   }
 
   async function sendCredits () {
+    if (busy) return
     if (!current || !selectedRecipient) return showSendFailure('Choose a recipient to send to.')
     if (state && state.snapshotOnly) {
       return showSendFailure('Token snapshot is loaded. Wait for the full token to sync before sending.')
@@ -1214,7 +1226,10 @@
     render()
     setStatus('Sending…')
     const walletId = current.id
-    const request = window.rmp2p.wallet.send(walletId, toAddress, String(amount))
+    busy = true
+    const sendConfirmButton = document.getElementById('wallet_send_confirm')
+    if (sendConfirmButton) sendConfirmButton.disabled = true
+    const request = Promise.resolve().then(() => window.rmp2p.wallet.send(walletId, toAddress, String(amount)))
     let settled = false
     const timer = setTimeout(() => {
       if (!settled) {
@@ -1248,10 +1263,15 @@
         return
       }
       settled = true
-      state = previous
-      render()
+      if (current && current.id === walletId) {
+        state = previous
+        render()
+      }
       setStatus('')
       showSendFailure(message)
+    }).finally(() => {
+      busy = false
+      if (sendConfirmButton) sendConfirmButton.disabled = false
     })
   }
 
@@ -1286,16 +1306,16 @@
   }
 
   async function joinWallet () {
-    let code = els.inviteInput.value.trim()
-    if (!code) return showError('Paste the invite code first')
-    const inviteMatch = code.match(/[?&]invite=([^&]+)/)
-    if (inviteMatch) code = decodeURIComponent(inviteMatch[1])
-    if (/^[0-9]{6}$/.test(code)) {
-      const inv = await window.rmp2p.wallet.fetchInvite(code)
-      code = makeV2Code(inv.k, inv.a, inv.exp)
-    }
     clearError()
     try {
+      let code = els.inviteInput.value.trim()
+      if (!code) return showError('Paste the invite code first')
+      const inviteMatch = code.match(/[?&]invite=([^&]+)/)
+      if (inviteMatch) code = decodeURIComponent(inviteMatch[1])
+      if (/^[0-9]{6}$/.test(code)) {
+        const inv = await window.rmp2p.wallet.fetchInvite(code)
+        code = makeV2Code(inv.k, inv.a, Math.floor(inv.exp / 1000))
+      }
       const local = await window.rmp2p.wallet.localJoin(code)
       window.rmp2p.wallet.registerHolder(local).catch(() => {})
       const requestCode = local.code
@@ -1847,6 +1867,10 @@
       } catch {}
     }
 
+    if (!state) {
+      setFieldError('wallet_issue_error', 'Token state is not loaded yet. Wait for sync and try again.')
+      return
+    }
     busy = true
     clearError()
     showLoading('Issue started', 'Issuing ' + formatCredits(amount, d) + ' credits')
@@ -1857,7 +1881,7 @@
     render()
     setStatus('Issuing…')
     const walletId = current.id
-    const request = window.rmp2p.wallet.issue(walletId, String(amount))
+    const request = Promise.resolve().then(() => window.rmp2p.wallet.issue(walletId, String(amount)))
     let settled = false
     const timer = setTimeout(() => {
       if (!settled) {
@@ -1891,8 +1915,10 @@
         return
       }
       settled = true
-      state = previous
-      render()
+      if (current && current.id === walletId) {
+        state = previous
+        render()
+      }
       setStatus('')
       showIssueFailure(message)
     }).finally(() => { busy = false })
@@ -2050,7 +2076,12 @@
       const key = params.get('k')
       const asset = params.get('a') || ''
       const exp = Number(params.get('exp'))
-      if (key && exp > Date.now()) {
+      if (key) {
+        if (!Number.isFinite(exp) || exp <= Date.now()) {
+          openWithCode('')
+          showError('Invite link has expired')
+          return
+        }
         const v2 = makeV2Code(key, asset, Math.floor(exp / 1000))
         openWithInvite(v2)
         return
@@ -2167,13 +2198,17 @@
     showLoading(role === 'allocator' ? 'Adding allocator…' : 'Adding holder…', 'Waiting for the member to respond')
     try {
       await window.rmp2p.wallet.noteAddRole(walletId, id, role)
-      await window.rmp2p.wallet.sendControl(id, {
+      const addPayload = {
         op: 'add-request',
         walletKey: state.key,
         assetId: state.assetId,
+        decimals: Number.isInteger(state.decimals) ? state.decimals : 0,
         name: state.name,
-        role
-      })
+        role,
+        to: id
+      }
+      const signedAdd = await window.rmp2p.wallet.signAddRequest(addPayload)
+      await window.rmp2p.wallet.sendControl(id, { ...addPayload, proof: signedAdd && signedAdd.proof })
       const found = await waitForHolder(walletId, id)
       if (!found) throw new Error('The member did not respond yet. Ask them to open the app and try again.')
       hideLoading()
@@ -2377,7 +2412,7 @@
   // A holder can arrive from an invite deep link: ?walletInvite=<code>
   try {
     const params = new URLSearchParams(window.location.search)
-    const query = params.get('walletQuery')
+    const query = params.get('walletQuery') || params.get('walletInvite')
     if (query) setTimeout(() => openWithLink(query), 1000)
   } catch {}
 })()

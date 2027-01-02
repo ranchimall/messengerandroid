@@ -32,8 +32,10 @@ class CredentialStore(context: Context) {
             val blob = Base64.encodeToString(iv, Base64.NO_WRAP) + ":" +
                 Base64.encodeToString(encrypted, Base64.NO_WRAP)
             prefs.edit().putString(KEY_DATA, blob).apply()
+            AuditLog.append("credential-store-save-ok")
         } catch (t: Throwable) {
             Log.e(TAG, "could not persist credentials", t)
+            AuditLog.append("credential-store-save-failed", org.json.JSONObject().put("error", "${t.javaClass.simpleName}: ${t.message ?: ""}".take(320)))
         }
     }
 
@@ -46,9 +48,12 @@ class CredentialStore(context: Context) {
             val data = Base64.decode(parts[1], Base64.NO_WRAP)
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, secretKey(), GCMParameterSpec(128, iv))
-            String(cipher.doFinal(data), Charsets.UTF_8)
+            val raw = String(cipher.doFinal(data), Charsets.UTF_8)
+            AuditLog.append("credential-read-ok")
+            raw
         } catch (t: Throwable) {
             Log.e(TAG, "could not read credentials", t)
+            AuditLog.append("credential-read-failed", org.json.JSONObject().put("error", "${t.javaClass.simpleName}: ${t.message ?: ""}".take(320)))
             null
         }
     }

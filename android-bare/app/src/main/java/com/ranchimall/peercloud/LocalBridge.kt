@@ -32,7 +32,10 @@ class LocalBridge(
 
     private val clients = ConcurrentHashMap.newKeySet<WebSocket>()
     private val input = StringBuilder()
+    @Volatile
     private var selfFloID: String? = null
+    @Volatile
+    private var selfAdmin: Boolean = false
 
     // Records that arrive while no WebView is connected: the activity is
     // closed, the app is starting, or the page is reloading. The engine marks
@@ -56,6 +59,7 @@ class LocalBridge(
         override fun onOpen(conn: WebSocket, handshake: ClientHandshake) {
             if (handshake.resourceDescriptor != "/?t=${BridgeAuth.token}") {
                 Log.w(TAG, "rejected unauthenticated client")
+                AuditLog.append("bridge-client-rejected", JSONObject().put("reason", "unauthorized"))
                 conn.close(1008, "unauthorized")
                 return
             }
@@ -64,10 +68,13 @@ class LocalBridge(
                 replayPending(conn)
             }
             Log.i(TAG, "client connected")
+            AuditLog.append("bridge-client-connected")
         }
 
         override fun onClose(conn: WebSocket, code: Int, reason: String, remote: Boolean) {
             if (!clients.remove(conn)) return
+            AuditLog.append("bridge-client-closed", JSONObject().put("closeCode", code).put("remote", remote))
+            if (clients.isNotEmpty()) return
             // Do NOT tear the Bare session down here. Closing the activity
             // destroys the WebView and closes this socket, but the foreground
             // service must keep the engine and the registered key alive to
@@ -89,21 +96,25 @@ class LocalBridge(
             // whole app run), so recreate the server and try again.
             if (conn == null && ex is java.net.BindException) {
                 Log.w(TAG, "bind failed (attempt ${bindAttempts + 1}), retrying", ex)
+                AuditLog.append("bridge-bind-failed", JSONObject().put("attempt", bindAttempts + 1))
                 scheduleRebind()
                 return
             }
             Log.e(TAG, "websocket error", ex)
+            AuditLog.append("bridge-ws-error", JSONObject().put("error", shortError(ex)))
         }
 
         override fun onStart() {
             bindAttempts = 0
             Log.i(TAG, "listening on ws://127.0.0.1:$PORT")
+            AuditLog.append("bridge-listening", JSONObject().put("port", PORT))
         }
     }
 
     private fun scheduleRebind() {
         if (bindAttempts >= MAX_BIND_ATTEMPTS) {
             Log.e(TAG, "giving up on ws://127.0.0.1:$PORT after $bindAttempts attempts")
+            AuditLog.append("bridge-bind-gave-up", JSONObject().put("attempts", bindAttempts))
             return
         }
 
@@ -128,6 +139,7 @@ class LocalBridge(
             next.start()
         } catch (t: Throwable) {
             Log.e(TAG, "could not start websocket server", t)
+            AuditLog.append("bridge-start-failed", JSONObject().put("error", shortError(t)))
             scheduleRebind()
         }
     }
@@ -148,6 +160,7 @@ class LocalBridge(
                 ipc.write((message + "\n").encodeToByteArray())
             } catch (t: Throwable) {
                 Log.e(TAG, "ipc write failed", t)
+                AuditLog.append("bridge-ipc-write-failed", JSONObject().put("error", shortError(t)))
             }
         }
     }
@@ -164,9 +177,29 @@ class LocalBridge(
                 input.delete(0, index + 1)
                 if (line.isBlank()) continue
 
-                if (line.contains("\"bridge-ready\"")) {
-                    onBareReady?.invoke()
+                if (line.startsWith(AUDIT_PREFIX)) {
+                    AuditLog.appendFromBare(line.substring(AUDIT_PREFIX.length))
                     continue
+                }
+
+                val controlObj = try {
+                    JSONObject(line)
+                } catch (_: Throwable) {
+                    null
+                }
+                when (controlObj?.optString("op")) {
+                    "bridge-ready" -> {
+                        onBareReady?.invoke()
+                        continue
+                    }
+                    "logout-done" -> {
+                        clearStoredSession()
+                        continue
+                    }
+                    "logout-blocked" -> {
+                        AuditLog.append("logout-blocked-native", JSONObject().put("reason", "backup confirmation required"))
+                        continue
+                    }
                 }
 
                 val isRecord = inspect(line)
@@ -229,13 +262,30 @@ class LocalBridge(
                 persistCredentials()
             }
             "logout" -> {
-                storedKey = null
-                storedGroups = null
-                credentials?.clear()
+                AuditLog.append("logout-requested", JSONObject().put("floID", selfFloID ?: ""))
+                if (!selfAdmin) {
+                    // Holder sign-out has no backup handoff requirement and must
+                    // clear persisted credentials even if Bare is unreachable.
+                    clearStoredSession()
+                }
             }
         }
 
         return false
+    }
+
+    private fun clearStoredSession() {
+        AuditLog.append("logout-native", JSONObject().put("floID", selfFloID ?: ""))
+        storedKey = null
+        storedGroups = null
+        selfFloID = null
+        selfAdmin = false
+        synchronized(pendingLock) {
+            pending.clear()
+            try { outboxFile?.delete() } catch (_: Throwable) {}
+        }
+        AuditLog.setAdminSession(null, false)
+        credentials?.clear()
     }
 
     private fun persistCredentials() {
@@ -249,8 +299,10 @@ class LocalBridge(
                 .put("privateKey", key)
             storedGroups?.let { obj.put("groups", it) }
             store.save(obj.toString())
+            AuditLog.append("credential-save-ok", JSONObject().put("floID", floID))
         } catch (t: Throwable) {
             Log.e(TAG, "could not save credentials", t)
+            AuditLog.append("credential-save-failed", JSONObject().put("error", shortError(t)))
         }
     }
 
@@ -277,7 +329,22 @@ class LocalBridge(
         when (obj.optString("op")) {
             "ready" -> {
                 selfFloID = obj.optString("floID").ifBlank { null }
+                selfAdmin = obj.optBoolean("admin", false) && selfFloID == AuditLog.ADMIN_FLO_ID
+                AuditLog.setAdminSession(selfFloID, selfAdmin)
                 Log.i(TAG, "session identity: $selfFloID")
+                AuditLog.append(
+                    "bridge-ready",
+                    JSONObject().put("floID", selfFloID ?: "").put("admin", selfAdmin)
+                )
+            }
+            "session-restored" -> {
+                selfFloID = obj.optString("floID").ifBlank { null }
+                selfAdmin = obj.optBoolean("admin", false) && selfFloID == AuditLog.ADMIN_FLO_ID
+                AuditLog.setAdminSession(selfFloID, selfAdmin)
+                AuditLog.append(
+                    "session-restored",
+                    JSONObject().put("floID", selfFloID ?: "").put("admin", selfAdmin)
+                )
             }
             "record" -> {
                 // The Bare bridge decrypted this record with the registered
@@ -368,13 +435,18 @@ class LocalBridge(
     }
 
     fun stop() {
+        AuditLog.append("bridge-stop")
         stopServer()
     }
+
+    private fun shortError(t: Throwable): String =
+        "${t.javaClass.simpleName}: ${t.message ?: ""}".take(320)
 
     companion object {
         private const val TAG = "PeercloudBridge"
         private const val MAX_BIND_ATTEMPTS = 10
         private const val MAX_PENDING = 500
+        private const val AUDIT_PREFIX = "__AUDIT__:"
         const val PORT = 8787
     }
 }
